@@ -57,9 +57,27 @@ $script:server = Start-Process `
     -RedirectStandardError $errorPath `
     -PassThru
 
+# Identidade propria nas notificacoes. Sem isso o Windows agrupa todo script
+# PowerShell com icone na bandeja (inclusive a Local Library) sob
+# "Windows PowerShell" e reaproveita o primeiro icone que guardou.
+$appId = "TuPi.Tray"
+try {
+    $aumidKey = "HKCU:\Software\Classes\AppUserModelId\$appId"
+    if (-not (Test-Path $aumidKey)) { [void](New-Item -Path $aumidKey -Force) }
+    Set-ItemProperty -Path $aumidKey -Name DisplayName -Value "TuPi"
+    Set-ItemProperty -Path $aumidKey -Name IconUri -Value (Join-Path $projectPath "public\assets\icon-192.png")
+
+    Add-Type -Namespace TuPi -Name Shell32 -MemberDefinition @'
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+'@
+    [void][TuPi.Shell32]::SetCurrentProcessExplicitAppUserModelID($appId)
+}
+catch { }
+
 # Cria o icone na bandeja
 $tray = New-Object System.Windows.Forms.NotifyIcon
-$tray.Icon = New-Object System.Drawing.Icon("D:\Programacao\TuPi\public\assets\favicon.ico")
+$tray.Icon = New-Object System.Drawing.Icon("D:\Programacao\TuPi\public\assets\favicon.ico", [System.Windows.Forms.SystemInformation]::SmallIconSize)
 $tray.Text = "TuPi - Servidor"
 $tray.Visible = $true
 
