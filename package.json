@@ -10,7 +10,8 @@
     "vendor": "node scripts/build-vendor.js",
     "test": "node --test",
     "test:browser": "node tests/browser/whiteboard.cjs",
-    "test:browser:notifications": "node tests/browser/activity-notifications.cjs"
+    "test:browser:notifications": "node tests/browser/activity-notifications.cjs",
+    "test:browser:voice": "node tests/browser/voice-features.cjs"
   },
   "engines": {
     "node": ">=20"
@@ -20,6 +21,7 @@
   },
   "devDependencies": {
     "@formkit/auto-animate": "^0.10.0",
+    "@jitsi/rnnoise-wasm": "^0.2.1",
     "@phosphor-icons/web": "^2.1.2",
     "esbuild": "^0.28.2",
     "motion": "^14.6.0",

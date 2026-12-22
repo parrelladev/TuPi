@@ -228,11 +228,37 @@ export function createUI() {
     const enabled = state === 'on';
     button.classList.toggle('mic-enabled', enabled);
     button.setAttribute('aria-pressed', String(enabled));
-    button.setAttribute('aria-label', enabled ? 'Desligar microfone' : 'Ativar microfone');
-    const message = state === 'on' ? 'Microfone ligado' : state === 'denied' ? 'Microfone sem permissão' : state === 'error' ? 'Falha ao ativar microfone' : 'Microfone desligado';
+    button.setAttribute('aria-label', enabled ? 'Silenciar microfone' : 'Ativar microfone');
     if (state === 'denied') notify('Permita o acesso ao microfone nas configurações do navegador.');
     else if (state === 'error') notify('Não foi possível ativar o microfone.');
     emitLocalMedia();
+  }
+
+  function setNoiseCancellationUI(profile, options = {}) {
+    const { fallback = false, loading = false, engine = 'none' } = options;
+    const labels = {
+      strong: loading ? 'Carregando…' : fallback ? (engine === 'rnnoise' ? 'IA Leve (fallback)' : 'Padrão (fallback)') : 'IA Forte',
+      enhanced: fallback ? 'Padrão (fallback)' : 'IA Leve',
+      standard: 'Padrão',
+      natural: 'Desativado'
+    };
+    const audioProfile = $('audioProfile');
+    if (audioProfile && audioProfile.value !== profile) audioProfile.value = profile;
+    const lobbyNoise = $('lobbyNoiseSelect');
+    if (lobbyNoise && lobbyNoise.value !== profile) lobbyNoise.value = profile;
+    const label = labels[profile] || 'Padrão';
+    const valueEl = $('noiseMenuValue');
+    if (valueEl) valueEl.textContent = label;
+    const menuBtn = $('noiseMenuBtn');
+    if (menuBtn) {
+      const hint = profile === 'strong' && loading
+        ? 'Cancelamento de ruído: carregando IA Forte em segundo plano…'
+        : fallback
+          ? `Cancelamento de ruído: modo solicitado indisponível, usando ${label}`
+          : `Cancelamento de ruído: ${label}. Clique para alternar.`;
+      menuBtn.setAttribute('aria-label', hint);
+      menuBtn.title = hint;
+    }
   }
 
   function setSourceState(source, state) {
@@ -308,5 +334,5 @@ export function createUI() {
     setAudioPlaybackBlocked(false);
   }
 
-  return { $, onLocalMedia, setPreferredSpeaker, setRemoteFlags, getRemoteFlags, setScreenAudio, playScreenAudio, setRemoteName, getRemoteName, setLobbyState, clearMessages, setReconnectBusy, notify, status, setParticipantCount, setChatConnected, setChatUnread, setChatOpen, setChatSoundEnabled, addMessage, renderScreen, renderCamera, setDevices, setSourceState, setMicState, setPeerMediaStatus, setRemoteAudio, setAudioPlaybackBlocked, setNotificationAudioBlocked, setEffectiveQuality, setConnectionDiagnostics, setConnectionQuality, getTranscript, setCodecCapabilities, closeShareSettings, clearRoomView };
+  return { $, onLocalMedia, setPreferredSpeaker, setRemoteFlags, getRemoteFlags, setScreenAudio, playScreenAudio, setRemoteName, getRemoteName, setLobbyState, clearMessages, setReconnectBusy, notify, status, setParticipantCount, setChatConnected, setChatUnread, setChatOpen, setChatSoundEnabled, addMessage, renderScreen, renderCamera, setDevices, setSourceState, setMicState, setNoiseCancellationUI, setPeerMediaStatus, setRemoteAudio, setAudioPlaybackBlocked, setNotificationAudioBlocked, setEffectiveQuality, setConnectionDiagnostics, setConnectionQuality, getTranscript, setCodecCapabilities, closeShareSettings, clearRoomView };
 }

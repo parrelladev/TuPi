@@ -2,7 +2,8 @@
 
 // Service Worker do TuPi: (1) abre o app offline (rede primeiro, cache como reserva) e
 // (2) entrega arquivos recebidos por P2P ao gerenciador de downloads do navegador, em stream.
-const CACHE = 'tupi-shell-v6';
+const CACHE = 'tupi-shell-v9';
+const MODEL_CACHE = 'tupi-models-v1';
 const PRECACHE = [
   '/js/features/activity-notifications.js',
   '/', '/app.js', '/style.css', '/manifest.webmanifest',
@@ -11,8 +12,8 @@ const PRECACHE = [
   '/js/core/signaling.js', '/js/core/peer.js', '/js/core/quality.js', '/js/core/stats.js', '/js/core/diagnostics.js', '/js/core/diagnostics-runner.js',
   '/css/stage-layout.css', '/js/features/stage-layout.js', '/css/whiteboard.css', '/js/features/whiteboard/index.js', '/js/features/whiteboard/view.js', '/js/features/whiteboard/renderer.js', '/js/features/whiteboard/export.js', '/js/features/chat.js', '/js/features/files.js', '/js/features/stream-save.js', '/js/features/youtube.js', '/js/features/media.js',
   '/js/features/avatars.js', '/js/features/presence.js', '/js/features/voice.js', '/js/features/speaker.js',
-  '/js/features/notifier.js', '/js/features/screen.js',
-  '/vendor/open-props.css', '/vendor/motion.js', '/vendor/auto-animate.js',
+  '/js/features/notifier.js', '/js/features/screen.js', '/js/features/noise-canceller.js', '/js/features/muted-speech.js',
+  '/vendor/open-props.css', '/vendor/motion.js', '/vendor/auto-animate.js', '/vendor/rnnoise-worklet.js', '/vendor/deepfilternet3-worklet.js',
   '/vendor/phosphor/phosphor.css', '/vendor/phosphor/Phosphor.woff2', '/vendor/phosphor/Phosphor-Fill.woff2'
 ];
 const DOWNLOAD_PREFIX = '/sw-download/';
@@ -24,7 +25,7 @@ self.addEventListener('install', event => {
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim()));
+  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE && key !== MODEL_CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim()));
 });
 
 self.addEventListener('fetch', event => {
@@ -33,8 +34,18 @@ self.addEventListener('fetch', event => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith(DOWNLOAD_PREFIX)) { event.respondWith(serveDownload(url.pathname.slice(DOWNLOAD_PREFIX.length))); return; }
   if (request.method !== 'GET' || url.pathname === '/signal' || url.pathname.startsWith('/api/')) return;
+  if (url.pathname.startsWith('/vendor/deepfilternet3/') || url.pathname.startsWith('/vendor/rnnoise/')) { event.respondWith(cacheFirst(request, MODEL_CACHE)); return; }
   event.respondWith(networkFirst(request));
 });
+
+async function cacheFirst(request, cacheName) {
+  const cache = await caches.open(cacheName);
+  const cached = await cache.match(request, { ignoreVary: true });
+  if (cached) return cached;
+  const response = await fetch(request);
+  if (response.ok && response.type === 'basic') cache.put(request, response.clone()).catch(() => {});
+  return response;
+}
 
 async function networkFirst(request) {
   const cache = await caches.open(CACHE);
@@ -43,7 +54,7 @@ async function networkFirst(request) {
     if (response.ok && response.type === 'basic') cache.put(request, response.clone()).catch(() => {});
     return response;
   } catch (error) {
-    const cached = await cache.match(request, { ignoreSearch: true }) || (request.mode === 'navigate' ? await cache.match('/') : undefined);
+    const cached = await cache.match(request, { ignoreSearch: true, ignoreVary: true }) || (request.mode === 'navigate' ? await cache.match('/', { ignoreVary: true }) : undefined);
     if (cached) return cached;
     throw error;
   }

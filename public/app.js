@@ -11,6 +11,8 @@ import { ConnectionStats } from './js/core/stats.js';
 import { FileTransfers } from './js/features/files.js';
 import { YouTubeTogether } from './js/features/youtube.js';
 import { Voice } from './js/features/voice.js';
+import { NoiseCanceller } from './js/features/noise-canceller.js';
+import { MutedSpeechDetector } from './js/features/muted-speech.js';
 import { Presence } from './js/features/presence.js';
 import { Speaker } from './js/features/speaker.js';
 import { Notifier } from './js/features/notifier.js';
@@ -25,9 +27,11 @@ initFx();
 const ui = createUI();
 const chat = new Chat(ui);
 const activityNotifications = new ActivityNotifications(chat);
-const media = new Media(ui);
+const noiseCanceller = new NoiseCanceller();
+const mutedSpeechDetector = new MutedSpeechDetector();
+const media = new Media(ui, { noiseCanceller });
 media.onScreenStarted = () => activityNotifications.publish('screen-started');
-const voice = new Voice(ui, media);
+const voice = new Voice(ui, media, { mutedSpeechDetector, onMutedSpeechAlert: () => { void chat.playNotification('muted-speech'); } });
 const presence = new Presence(ui, media, voice);
 const quality = new QualitySettings(ui, media);
 media.quality = quality;
@@ -91,8 +95,11 @@ mountDiagnostics(() => {
   const context = voice.context;
   diagnostics.record('audio-context', { state: context?.state, baseLatencyMs: context?.baseLatency == null ? null : context.baseLatency * 1000,
     outputLatencyMs: context?.outputLatency == null ? null : context.outputLatency * 1000, routed: voice.output.active, blocked: voice.output.blocked });
-  const settings = media.micStream?.getAudioTracks()[0]?.getSettings() || {};
-  diagnostics.record('capture', { streamPresent: Boolean(media.micStream), audioTrackCount: media.micStream?.getAudioTracks().length || 0,
+  const settings = media.getCaptureSettings();
+  const nc = media.getNoiseCancellationState();
+  diagnostics.record('capture', { streamPresent: media.isMicCapturing(), micActive: media.isMicActive(), micMuted: media.isMicMuted(),
+    audioTrackCount: media.micStream?.getAudioTracks().length || 0,
+    noiseCancellation: nc.profile, noiseCancellationEngine: nc.engine, noiseCancellationActive: nc.active, noiseCancellationLoading: nc.loading, noiseCancellationFallback: nc.fallback,
     latencyMs: settings.latency == null ? null : settings.latency * 1000,
     sampleRate: settings.sampleRate, echoCancellation: settings.echoCancellation, noiseSuppression: settings.noiseSuppression, autoGainControl: settings.autoGainControl });
   diagnostics.record('buffers', { chatBytes: chat.channel?.bufferedAmount, fileBytes: files.channel?.bufferedAmount,
@@ -132,6 +139,8 @@ async function startCall() {
   clearGrace();
   if (inCall) return;
   inCall = true;
+  media.setInCall(true);
+  void media.ensureMicForCall();
   stopAutoReconnect();
   connectedAt = 0;
   ui.$('endScreen').classList.add('hidden');
@@ -151,13 +160,14 @@ async function startCall() {
   connectionStats.start();
 }
 
-// Volta ao lobby (ainda online, esperando alguém). Microfone e câmera continuam como estavam.
+// Volta ao lobby (ainda online, esperando alguém). Microfone ativo e câmera continuam ligados; microfone silenciado (soft-mute) é encerrado.
 async function endCall(showSummary = true) {
   clearGrace();
   stopAutoReconnect();
   peer.reset();
   whiteboard.close();
   youtube.leave();
+  media.setInCall(false);
   if (media.screenStream) await media.stopSource('screen');
   if (!inCall) return;
   inCall = false;
@@ -217,6 +227,7 @@ async function handleSignal(message) {
 async function joinLobby() {
   if (signaling) return;
   void notifier.requestPermission();
+  void media.ensureMicForCall();
   leaving = false;
   ui.setLobbyState('connecting', 0);
   if (!window.isSecureContext) ui.notify('WebRTC requer HTTPS ou localhost para microfone, câmera e tela.');
@@ -260,6 +271,7 @@ async function leaveLobby() {
   peer.reset();
   whiteboard.close();
   youtube.leave();
+  media.setInCall(false);
   await media.stop();
   ui.clearMessages();
   lobbyCount = 0;
@@ -427,7 +439,7 @@ ui.$('lobbyLeaveBtn').addEventListener('click', () => { void leaveLobby(); });
 ui.$('leaveBtn').addEventListener('click', () => { void leaveLobby(); });
 ui.$('reconnectBtn').addEventListener('click', () => { void reconnectCall(); });
 
-// Os seletores de dispositivo do lobby espelham os do menu "Mais" da chamada.
+// Os seletores de dispositivo e ruído do lobby espelham os do menu "Mais" da chamada.
 for (const [lobbyId, mainId] of [['lobbyMicSelect', 'microphoneSelect'], ['lobbyCameraSelect', 'cameraSelect']]) {
   const lobbySelect = ui.$(lobbyId);
   const mainSelect = ui.$(mainId);
@@ -437,9 +449,16 @@ for (const [lobbyId, mainId] of [['lobbyMicSelect', 'microphoneSelect'], ['lobby
   });
   mainSelect.addEventListener('change', () => { lobbySelect.value = mainSelect.value; });
 }
+ui.$('lobbyNoiseSelect')?.addEventListener('change', event => { void media.setAudioProfile(event.target.value); });
+const NOISE_CYCLE = Media.AUDIO_PROFILES;
+ui.$('noiseMenuBtn')?.addEventListener('click', () => {
+  const next = NOISE_CYCLE[(NOISE_CYCLE.indexOf(media.audioProfile) + 1) % NOISE_CYCLE.length];
+  void media.setAudioProfile(next);
+});
 ui.$('lobbyName').addEventListener('keydown', event => {
   if (event.key === 'Enter') { event.preventDefault(); event.target.blur(); if (!signaling) void joinLobby(); }
 });
+void media.autoEnableMicForLobby();
 
 ui.$('chatToggleBtn').addEventListener('click', () => {
   const room = ui.$('room');

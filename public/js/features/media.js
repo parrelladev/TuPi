@@ -1,7 +1,11 @@
 export class Media {
-  constructor(ui) {
+  static AUDIO_PROFILES = ['strong', 'enhanced', 'standard', 'natural'];
+
+  constructor(ui, { noiseCanceller = null } = {}) {
     this.ui = ui;
+    this.noiseCanceller = noiseCanceller;
     this.micStream = null;
+    this.processedMic = null;
     this.cameraStream = null;
     this.screenStream = null;
     this.audioSender = null;
@@ -13,7 +17,15 @@ export class Media {
     this.micBusy = false;
     this.cameraBusy = false;
     this.screenBusy = false;
-    this.audioProfile = 'standard';
+    this.micMuted = false;
+    this.inCall = false;
+    this.userDisabledMicInLobby = false;
+    this.micEpoch = 0;
+    this.audioSenderQueue = Promise.resolve();
+    this.noiseCancellationFallback = false;
+    this.noiseCancellationLoading = false;
+    this.noiseCancellationEngine = 'none';
+    this.audioProfile = this.loadAudioProfile();
     this.quality = null;
     ui.$('micBtn').addEventListener('click', () => this.toggleMic());
     ui.$('cameraBtn').addEventListener('click', () => this.toggleCamera());
@@ -28,17 +40,207 @@ export class Media {
     });
     ui.$('microphoneSelect').addEventListener('change', event => { void this.changeDevice('audioinput', event.target.value); });
     ui.$('cameraSelect').addEventListener('change', event => { void this.changeDevice('videoinput', event.target.value); });
-    ui.$('audioProfile').addEventListener('change', event => {
-      this.audioProfile = event.target.value;
-      if (this.micStream) void this.changeDevice('audioinput', ui.$('microphoneSelect').value);
-    });
+    ui.$('audioProfile').addEventListener('change', event => { void this.setAudioProfile(event.target.value); });
+    this.emitNoiseUI();
     navigator.mediaDevices?.addEventListener?.('devicechange', () => { void this.refreshDevices(); });
     void this.refreshDevices();
   }
 
+  loadAudioProfile() {
+    try {
+      const saved = localStorage.getItem('tupi-audio-profile');
+      if (Media.AUDIO_PROFILES.includes(saved)) return saved;
+    } catch { /* sem localStorage */ }
+    const lowResource = this.noiseCanceller?.constructor?.isLowResourceDevice?.() === true;
+    return lowResource ? 'enhanced' : 'strong';
+  }
+
+  saveAudioProfile() {
+    try { localStorage.setItem('tupi-audio-profile', this.audioProfile); } catch { /* só nesta sessão */ }
+  }
+
+  emitNoiseUI() {
+    this.ui.setNoiseCancellationUI?.(this.audioProfile, {
+      fallback: this.noiseCancellationFallback,
+      loading: this.noiseCancellationLoading,
+      engine: this.noiseCancellationEngine
+    });
+  }
+
+  async setAudioProfile(profile) {
+    if (!Media.AUDIO_PROFILES.includes(profile)) return;
+    if (profile === this.audioProfile && !this.noiseCancellationFallback) return;
+    this.audioProfile = profile;
+    this.noiseCancellationFallback = false;
+    this.noiseCancellationLoading = false;
+    this.saveAudioProfile();
+    this.emitNoiseUI();
+    if (this.micStream) await this.changeDevice('audioinput', this.ui.$('microphoneSelect').value);
+  }
+
+  isMicCapturing() { return Boolean(this.micStream); }
+  isMicActive() { return Boolean(this.micStream) && !this.micMuted; }
+  isMicMuted() { return Boolean(this.micStream) && this.micMuted; }
+  getOutboundAudioTrack() { return this.isMicActive() ? (this.processedMic?.track || this.micStream?.getAudioTracks()[0] || null) : null; }
+  getCaptureSettings() { return this.micStream?.getAudioTracks()[0]?.getSettings?.() || {}; }
+  getNoiseCancellationState() {
+    return {
+      profile: this.audioProfile,
+      engine: this.noiseCancellationEngine,
+      active: Boolean(this.processedMic),
+      loading: this.noiseCancellationLoading,
+      fallback: this.noiseCancellationFallback
+    };
+  }
+  getSpeechTelemetry(now) {
+    return this.noiseCanceller?.getSpeechTelemetry?.(now) || { engine: null, vad: 0, rms: 0, rmsOut: 0, vadFresh: false, rmsOutFresh: false };
+  }
+
+  syncAudioSender() {
+    this.audioSenderQueue = (this.audioSenderQueue || Promise.resolve())
+      .then(() => this.audioSender?.replaceTrack(this.getOutboundAudioTrack()))
+      .catch(() => {});
+    return this.audioSenderQueue;
+  }
+
+  setInCall(active) {
+    const next = Boolean(active);
+    this.inCall = next;
+    if (!next && this.isMicMuted()) void this.stopSource('mic');
+    this.noiseCanceller?.setSuspended?.(!next);
+    this.noiseCanceller?.setTelemetryEnabled?.(next && this.isMicMuted());
+  }
+
   audioConstraints(deviceId) {
+    const ai = this.audioProfile === 'strong' || this.audioProfile === 'enhanced';
     const natural = this.audioProfile === 'natural';
-    return { deviceId: deviceId ? { exact: deviceId } : undefined, channelCount: { ideal: 1 }, echoCancellation: !natural, noiseSuppression: !natural, autoGainControl: !natural };
+    return {
+      deviceId: deviceId ? { exact: deviceId } : undefined,
+      channelCount: { ideal: 1 },
+      echoCancellation: !natural,
+      noiseSuppression: !natural && !ai,
+      autoGainControl: !natural
+    };
+  }
+
+  async applyNoiseCancellation(rawStream, epoch) {
+    if (this.audioProfile === 'standard') {
+      this.noiseCancellationFallback = false;
+      this.noiseCancellationLoading = false;
+      this.noiseCancellationEngine = 'native';
+      this.emitNoiseUI();
+      return { pipeline: null, needsDf3Upgrade: false };
+    }
+    if (this.audioProfile === 'natural') {
+      this.noiseCancellationFallback = false;
+      this.noiseCancellationLoading = false;
+      this.noiseCancellationEngine = 'none';
+      this.emitNoiseUI();
+      return { pipeline: null, needsDf3Upgrade: false };
+    }
+    if (this.audioProfile === 'strong' && this.noiseCanceller?.hasDf3Assets?.()) {
+      const df3 = await this.noiseCanceller.process(rawStream, {
+        engine: 'df3',
+        onOverload: () => { void this.handleDf3Overload(epoch); }
+      });
+      if (epoch !== this.micEpoch) {
+        df3?.dispose?.();
+        return { stale: true };
+      }
+      if (df3) {
+        this.noiseCancellationFallback = false;
+        this.noiseCancellationLoading = false;
+        this.noiseCancellationEngine = 'df3';
+        this.emitNoiseUI();
+        return { pipeline: df3, needsDf3Upgrade: false };
+      }
+    }
+    // Para 'enhanced' ou abertura instantânea de 'strong' enquanto DeepFilterNet3 baixa em background.
+    const rnnoise = this.noiseCanceller ? await this.noiseCanceller.process(rawStream, { engine: 'rnnoise' }) : null;
+    if (epoch !== this.micEpoch) {
+      rnnoise?.dispose?.();
+      return { stale: true };
+    }
+    if (rnnoise) {
+      const needsDf3Upgrade = this.audioProfile === 'strong' && Boolean(this.noiseCanceller);
+      this.noiseCancellationFallback = false;
+      this.noiseCancellationLoading = needsDf3Upgrade;
+      this.noiseCancellationEngine = 'rnnoise';
+      this.emitNoiseUI();
+      return { pipeline: rnnoise, needsDf3Upgrade };
+    }
+    // Fallback automático para supressão de ruído nativa do navegador.
+    try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: true }); } catch { /* segue com constraints atuais */ }
+    this.noiseCancellationFallback = true;
+    this.noiseCancellationLoading = false;
+    this.noiseCancellationEngine = 'native';
+    this.emitNoiseUI();
+    return { pipeline: null, needsDf3Upgrade: false };
+  }
+
+  async upgradeToDf3(rawStream, epoch) {
+    if (!this.noiseCanceller || this.audioProfile !== 'strong' || epoch !== this.micEpoch || this.micStream !== rawStream) return;
+    this.noiseCancellationLoading = true;
+    this.emitNoiseUI();
+    const df3 = await this.noiseCanceller.process(rawStream, {
+      engine: 'df3',
+      replaceActive: false,
+      onOverload: () => { void this.handleDf3Overload(epoch); }
+    });
+    if (epoch !== this.micEpoch || this.audioProfile !== 'strong' || this.micStream !== rawStream) {
+      df3?.dispose?.();
+      if (epoch === this.micEpoch) {
+        this.noiseCancellationLoading = false;
+        this.emitNoiseUI();
+      }
+      return;
+    }
+    if (!df3) {
+      this.noiseCancellationLoading = false;
+      this.noiseCancellationFallback = true;
+      this.emitNoiseUI();
+      return;
+    }
+    const oldPipeline = this.processedMic;
+    df3.activate?.();
+    this.processedMic = df3;
+    this.noiseCancellationEngine = 'df3';
+    this.noiseCancellationLoading = false;
+    this.noiseCancellationFallback = false;
+    this.noiseCanceller?.setTelemetryEnabled?.(this.inCall && this.micMuted);
+    this.noiseCanceller?.setSuspended?.(!this.inCall);
+    await this.syncAudioSender();
+    oldPipeline?.dispose?.({ suspend: false });
+    this.emitNoiseUI();
+  }
+
+  async handleDf3Overload(epoch) {
+    if (epoch !== this.micEpoch || this.audioProfile !== 'strong' || !this.micStream) return;
+    const rawStream = this.micStream;
+    this.audioProfile = 'enhanced';
+    this.noiseCancellationLoading = false;
+    this.noiseCancellationFallback = false;
+    this.saveAudioProfile();
+    this.emitNoiseUI();
+    this.ui.notify?.('Filtro de ruído ajustado para IA Leve para manter o áudio fluido.');
+    const rnnoise = this.noiseCanceller ? await this.noiseCanceller.process(rawStream, { engine: 'rnnoise', replaceActive: false }) : null;
+    if (epoch !== this.micEpoch || this.micStream !== rawStream || this.audioProfile !== 'enhanced') {
+      rnnoise?.dispose?.();
+      return;
+    }
+    const oldPipeline = this.processedMic;
+    rnnoise?.activate?.();
+    this.processedMic = rnnoise;
+    this.noiseCancellationEngine = rnnoise ? 'rnnoise' : 'native';
+    if (!rnnoise) {
+      this.noiseCancellationFallback = true;
+      try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: true }); } catch { /* segue */ }
+    }
+    this.noiseCanceller?.setTelemetryEnabled?.(this.inCall && this.micMuted);
+    this.noiseCanceller?.setSuspended?.(!this.inCall);
+    await this.syncAudioSender();
+    oldPipeline?.dispose?.({ suspend: !rnnoise });
+    this.emitNoiseUI();
   }
 
   async attachSenders(audioSender, cameraSender, screenSender, screenAudioSender = null) {
@@ -47,7 +249,7 @@ export class Media {
     this.screenSender = screenSender;
     this.screenAudioSender = screenAudioSender;
     await Promise.all([
-      audioSender.replaceTrack(this.micStream?.getAudioTracks()[0] || null),
+      this.syncAudioSender(),
       cameraSender.replaceTrack(this.cameraStream?.getVideoTracks()[0] || null),
       screenSender.replaceTrack(this.screenStream?.getVideoTracks()[0] || null),
       screenAudioSender?.replaceTrack(this.screenStream?.getAudioTracks()[0] || null)
@@ -63,19 +265,94 @@ export class Media {
     return null;
   }
 
+  async _acquireMic({ silent = false } = {}) {
+    const apiError = this.mediaApiError('O microfone');
+    if (apiError) {
+      if (!silent) throw new Error(apiError);
+      return false;
+    }
+    const epoch = ++this.micEpoch;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: this.audioConstraints(this.ui.$('microphoneSelect').value), video: false });
+    if (epoch !== this.micEpoch) {
+      stream.getTracks().forEach(track => { track.onended = null; track.stop(); });
+      return false;
+    }
+    const result = await this.applyNoiseCancellation(stream, epoch);
+    if (epoch !== this.micEpoch || result?.stale) {
+      stream.getTracks().forEach(track => { track.onended = null; track.stop(); });
+      return false;
+    }
+    this.micStream = stream;
+    this.processedMic = result.pipeline;
+    this.micMuted = false;
+    this.noiseCanceller?.setTelemetryEnabled?.(false);
+    this.noiseCanceller?.setSuspended?.(!this.inCall);
+    const track = stream.getAudioTracks()[0];
+    track.onended = () => { if (this.micStream === stream) void this.stopSource('mic'); };
+    await this.syncAudioSender();
+    this.ui.setMicState('on');
+    await this.refreshDevices();
+    if (result.needsDf3Upgrade) void this.upgradeToDf3(stream, epoch);
+    return true;
+  }
+
+  async enableMic({ silent = false } = {}) {
+    if (this.isMicActive()) return true;
+    if (this.micBusy) return false;
+    this.micBusy = true;
+    try {
+      if (this.isMicMuted()) {
+        this.micMuted = false;
+        this.noiseCanceller?.setTelemetryEnabled?.(false);
+        this.noiseCanceller?.setSuspended?.(!this.inCall);
+        await this.syncAudioSender();
+        this.ui.setMicState('on');
+        return true;
+      }
+      return await this._acquireMic({ silent });
+    } catch (error) {
+      if (!silent) this.reportCaptureError(error, 'microfone');
+      return false;
+    } finally {
+      this.micBusy = false;
+    }
+  }
+
+  async autoEnableMicForLobby() {
+    if (this.userDisabledMicInLobby || this.isMicActive()) return false;
+    return this.enableMic({ silent: true });
+  }
+
+  ensureMicForCall() {
+    return this.autoEnableMicForLobby();
+  }
+
   async toggleMic() {
     if (this.micBusy) return;
     this.micBusy = true;
     try {
-      if (this.micStream) { await this.stopSource('mic'); return; }
-      const apiError = this.mediaApiError('O microfone'); if (apiError) throw new Error(apiError);
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: this.audioConstraints(this.ui.$('microphoneSelect').value), video: false });
-      this.micStream = stream;
-      const track = stream.getAudioTracks()[0];
-      track.onended = () => { if (this.micStream === stream) void this.stopSource('mic'); };
-      await this.audioSender?.replaceTrack(track);
-      this.ui.setMicState('on');
-      await this.refreshDevices();
+      if (this.isMicActive()) {
+        if (this.inCall) {
+          this.micMuted = true;
+          this.noiseCanceller?.setTelemetryEnabled?.(true);
+          await this.syncAudioSender();
+          this.ui.setMicState('muted');
+        } else {
+          this.userDisabledMicInLobby = true;
+          await this.stopSource('mic');
+        }
+        return;
+      }
+      if (this.isMicMuted()) {
+        this.micMuted = false;
+        this.noiseCanceller?.setTelemetryEnabled?.(false);
+        this.noiseCanceller?.setSuspended?.(!this.inCall);
+        await this.syncAudioSender();
+        this.ui.setMicState('on');
+        return;
+      }
+      this.userDisabledMicInLobby = false;
+      await this._acquireMic({ silent: false });
     } catch (error) { this.reportCaptureError(error, 'microfone'); }
     finally { this.micBusy = false; }
   }
@@ -149,10 +426,27 @@ export class Media {
     const props = { mic: ['micStream', 'audioSender'], camera: ['cameraStream', 'cameraSender'], screen: ['screenStream', 'screenSender'] }[source];
     const [streamKey, senderKey] = props;
     const stream = this[streamKey];
-    if (!stream) return;
+    if (source === 'mic') {
+      this.micEpoch++;
+      this.micMuted = false;
+      this.noiseCancellationLoading = false;
+      this.noiseCancellationEngine = 'none';
+      this.noiseCanceller?.setTelemetryEnabled?.(false);
+      this.processedMic?.dispose?.({ suspend: true });
+      this.processedMic = null;
+      this.emitNoiseUI();
+    }
+    if (!stream) {
+      if (source === 'mic') {
+        await this.syncAudioSender();
+        this.ui.setMicState('off');
+      }
+      return;
+    }
     this[streamKey] = null;
     stream.getTracks().forEach(track => { track.onended = null; track.stop(); });
-    await this[senderKey]?.replaceTrack(null);
+    if (source === 'mic') await this.syncAudioSender();
+    else await this[senderKey]?.replaceTrack(null);
     if (source === 'screen') await this.screenAudioSender?.replaceTrack(null);
     if (source === 'mic') this.ui.setMicState('off');
     if (source === 'camera') this.ui.renderCamera(null, this.remoteCameraStream);
@@ -161,19 +455,40 @@ export class Media {
 
   async changeDevice(kind, deviceId) {
     const source = kind === 'audioinput' ? 'mic' : 'camera';
-    if (!this[`${source === 'mic' ? 'mic' : 'camera'}Stream`]) return;
     const streamKey = source === 'mic' ? 'micStream' : 'cameraStream';
+    if (!this[streamKey]) return;
+    const epoch = source === 'mic' ? ++this.micEpoch : 0;
     try {
       const constraints = source === 'mic'
         ? { audio: this.audioConstraints(deviceId), video: false }
         : { audio: false, video: { deviceId: deviceId ? { exact: deviceId } : undefined, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } } };
       const nextStream = await navigator.mediaDevices.getUserMedia(constraints);
+      if (source === 'mic' && epoch !== this.micEpoch) {
+        nextStream.getTracks().forEach(old => { old.onended = null; old.stop(); });
+        return;
+      }
       const oldStream = this[streamKey];
       const track = source === 'mic' ? nextStream.getAudioTracks()[0] : nextStream.getVideoTracks()[0];
       track.onended = () => { if (this[streamKey] === nextStream) void this.stopSource(source); };
-      const sender = source === 'mic' ? this.audioSender : this.cameraSender;
-      await sender?.replaceTrack(track);
-      this[streamKey] = nextStream;
+      if (source === 'mic') {
+        const oldProcessed = this.processedMic;
+        this.processedMic = null;
+        oldProcessed?.dispose?.({ suspend: false });
+        const result = await this.applyNoiseCancellation(nextStream, epoch);
+        if (epoch !== this.micEpoch || result?.stale) {
+          nextStream.getTracks().forEach(old => { old.onended = null; old.stop(); });
+          return;
+        }
+        this.micStream = nextStream;
+        this.processedMic = result.pipeline;
+        this.noiseCanceller?.setTelemetryEnabled?.(this.inCall && this.micMuted);
+        this.noiseCanceller?.setSuspended?.(!this.inCall || !result.pipeline);
+        await this.syncAudioSender();
+        if (result.needsDf3Upgrade) void this.upgradeToDf3(nextStream, epoch);
+      } else {
+        await this.cameraSender?.replaceTrack(track);
+        this[streamKey] = nextStream;
+      }
       oldStream?.getTracks().forEach(old => { old.onended = null; old.stop(); });
       if (source === 'camera') this.ui.renderCamera(nextStream, this.remoteCameraStream);
       await this.refreshDevices();
@@ -196,6 +511,14 @@ export class Media {
   setRemoteScreenStream(stream) { this.remoteScreenStream = stream; this.ui.renderScreen(this.screenStream, stream); }
 
   async stop() {
+    this.micEpoch++;
+    this.micMuted = false;
+    this.noiseCancellationLoading = false;
+    this.noiseCancellationEngine = 'none';
+    this.processedMic?.dispose?.();
+    this.processedMic = null;
+    this.noiseCanceller?.dispose?.();
+    this.emitNoiseUI();
     const senders = [this.audioSender, this.cameraSender, this.screenSender];
     this.detachSenders();
     await Promise.allSettled(senders.map(sender => sender?.replaceTrack(null)));

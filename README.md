@@ -2,7 +2,7 @@
 
 Lobby minimalista para **2 pessoas** com voz, câmera, compartilhamento de tela, chat de texto, arquivos e YouTube em conjunto.
 
-Não há salas, códigos nem convites: existe um **lobby único e aberto**. Ao abrir o TuPi, cada pessoa vê uma tela de pré-entrada (prévia da câmera, microfone, câmera, seletores de dispositivo, avatar e nome) e escolhe **Participar agora**. Quando as duas pessoas estão online no lobby, a chamada começa sozinha; com o lobby cheio, quem chega espera e entra assim que abrir uma vaga. Cada pessoa escolhe um avatar entre 30 ícones de animais (`public/assets/avatars`) e um nome; o nome padrão é o do avatar, pode ser trocado no lobby e durante a chamada, e é mostrado para a outra pessoa. Microfone, câmera e captura de tela só são ativados quando cada pessoa escolhe os controles. Em “Dispositivos e áudio”, cada participante pode selecionar microfone/câmera e alternar entre processamento padrão (redução de eco/ruído e ganho automático, se suportados) e áudio natural. O visual usa a identidade TuPi e se adapta a telas grandes e celulares, com tema claro, escuro ou automático.
+Não há salas, códigos nem convites: existe um **lobby único e aberto**. Ao abrir o TuPi, cada pessoa vê uma tela de pré-entrada (prévia da câmera, microfone, câmera, seletores de dispositivo e de cancelamento de ruído, avatar e nome) e escolhe **Participar agora**. Quando as duas pessoas estão online no lobby, a chamada começa sozinha; com o lobby cheio, quem chega espera e entra assim que abrir uma vaga. Cada pessoa escolhe um avatar entre 30 ícones de animais (`public/assets/avatars`) e um nome; o nome padrão é o do avatar, pode ser trocado no lobby e durante a chamada, e é mostrado para a outra pessoa. Ao abrir o lobby, o TuPi tenta ativar o **microfone automaticamente** (silenciosamente se não houver permissão; desligar o microfone no lobby é respeitado ao entrar na chamada); câmera e compartilhamento de tela só ligam quando cada pessoa aciona os controles. O cancelamento de ruído roda 100% no cliente em 4 perfis (**IA Forte** com DeepFilterNet3, **IA Leve** com RNNoise 0.2, **Padrão** do navegador e **Natural** sem processamento), salvos em `tupi-audio-profile`. O visual usa a identidade TuPi e se adapta a telas grandes e celulares, com tema claro, escuro ou automático.
 
 ## Requisitos
 - Node.js 20+
@@ -21,7 +21,7 @@ O foco do TuPi é o uso em computadores domésticos. Não há serviço TURN incl
 
 Para configurar STUN/TURN opcionalmente, defina `ICE_SERVERS` como array JSON, por exemplo `[{"urls":["stun:stun.seudominio:3478"]}]`, ou use `STUN_URL`, `TURN_URL`, `TURN_USERNAME` e `TURN_CREDENTIAL`. Sem TURN, deixe suas variáveis vazias. Não salve credenciais permanentes em um repositório. Valores TURN enviados ao navegador são visíveis aos participantes; prefira credenciais temporárias emitidas pelo serviço TURN.
 
-Abra **http://localhost:3000** em duas abas do mesmo computador e clique em **Participar agora** em cada uma: a chamada começa quando as duas estiverem online. Ative microfone, câmera e/ou tela independentemente pelos controles. Use fones para evitar microfonia ao testar no mesmo dispositivo.
+Abra **http://localhost:3000** em duas abas do mesmo computador e clique em **Participar agora** em cada uma: a chamada começa quando as duas estiverem online. O microfone já tenta abrir ao entrar no lobby (pode ser desligado antes ou silenciado durante a chamada); câmera e tela são ativadas manualmente. Use fones para evitar microfonia ao testar no mesmo dispositivo.
 
 Para desenvolvimento com reinício automático:
 
@@ -43,14 +43,27 @@ HOST=127.0.0.1 PORT=3000 npm start
 - Existe um único lobby, com no máximo 2 pessoas. Não há rotas de criação ou consulta de salas (`/api/rooms` deixou de existir).
 - `GET /api/config` entrega a configuração pública de ICE; credenciais TURN disponibilizadas ao browser podem ser inspecionadas pelos participantes.
 - `ws(s)://.../signal` aceita `{ type: "join" }`. O servidor responde `joined` com `role` (`host` para quem chegou primeiro, `guest` para o segundo), avisa o primeiro com `peer-joined` e envia `lobby` com a quantidade de pessoas a quem está no lobby. Com 2 pessoas, quem tentar entrar recebe `error` com `code: "full"` (o cliente tenta de novo a cada 4 s). Só quem está no lobby recebe ou envia SDP/ICE, que o servidor valida antes de encaminhar.
-- `RTCPeerConnection` transporta microfone, câmera e tela por faixas de envio independentes; cada navegador controla suas fontes sem ligar dispositivos automaticamente.
+- `RTCPeerConnection` transporta microfone, câmera e tela por faixas de envio independentes; o microfone tenta ativar automaticamente no lobby (respeitando se for desligado antes da chamada), enquanto câmera e tela continuam sob demanda.
 - `RTCDataChannel` transporta texto diretamente entre os navegadores.
 - O aviso sonoro de novas mensagens vem ativado e toca para cada mensagem recebida; o botão **Som** permite silenciá-lo, e a preferência fica salva neste navegador. O áudio só começa após uma interação do usuário, conforme as regras do navegador. Mensagens recebidas com o chat fechado ou a aba em segundo plano acendem uma bolinha no botão **Chat** até o painel ser aberto.
 - Um canal `RTCDataChannel` separado transporta arquivos diretamente entre os navegadores. O recebimento pede consentimento, valida os blocos com SHA-256 encadeado e permite cancelar a transferência.
 - YouTube Watch Together usa um terceiro canal P2P para sincronizar o vídeo incorporado em cada navegador; o servidor TuPi não recebe nem retransmite vídeo. Abrir ou fechar o YouTube é um evento compartilhado: o botão acende nos dois lados, o painel abre e fecha para as duas pessoas e pode permanecer ativo junto com o quadro branco e o compartilhamento de tela.
 - O estado do lobby e as mensagens ficam somente em memória; quando uma pessoa sai, a outra recebe `peer-left` e volta a aguardar no lobby (com 5 s de tolerância para a pessoa voltar, por exemplo ao usar **Reconectar**).
 - O servidor limita conexões por endereço e mensagens de sinalização; os limites em processo único reduzem abuso básico, mas não substituem proteção distribuída.
-- Cabeçalhos CSP e de segurança restringem scripts e embeds ao TuPi e ao player do YouTube. O serviço não registra conteúdo de chat, arquivos, SDP ou mídia.
+- Cabeçalhos CSP e de segurança restringem scripts e embeds ao TuPi e ao player do YouTube (`script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com` para os módulos WASM locais de cancelamento de ruído, sem CDN, sem `blob:` e sem COOP/COEP). O servidor negocia compressão Brotli/Gzip (`Vary: Accept-Encoding`), `ETag`/`304` e `HEAD`, sem registrar conteúdo de chat, arquivos, SDP ou mídia.
+
+## Cancelamento de ruído e aviso de fala silenciada
+
+O cancelamento de ruído roda **100% no navegador de cada participante** via `AudioWorklet` + WebAssembly (sem envio de áudio ao servidor). O perfil fica salvo em `tupi-audio-profile` e pode ser trocado no **lobby**, em **Mais > Cancelamento de ruído** e em **Mais > Dispositivos e áudio**:
+
+- **IA Forte (`strong`):** [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) (build SIMD128 `workadventure/noise-suppression`, MIT/Apache-2.0, assets locais em `public/vendor/deepfilternet3/`). Padrão em desktops com suporte a WASM SIMD128; abre instantaneamente com RNNoise enquanto carrega em segundo plano e faz *hot-swap* sem corte. Inclui *watchdog* de CPU que rebaixa automaticamente para **IA Leve** em caso de sobrecarga.
+- **IA Leve (`enhanced`):** RNNoise 0.2 (`@jitsi/rnnoise-wasm`, `public/vendor/rnnoise/rnnoise.wasm` extraído em `npm run vendor`). Padrão em celulares/dispositivos com menos recursos ou sem SIMD128, ponte de abertura rápida do **IA Forte** e fallback automático.
+- **Padrão (`standard`):** processamento nativo do navegador (`echoCancellation`, `noiseSuppression`, `autoGainControl`).
+- **Natural (`natural`):** sem processamento (indicado para música/estúdio).
+
+Enquanto a pessoa está no lobby (`!inCall`), o contexto Web Audio do filtro fica suspenso (0% de CPU de inferência); ao iniciar a chamada, retoma em milissegundos. O `AudioContext` também é suspenso automaticamente nos modos `standard`/`natural` e quando o microfone é desligado.
+
+Durante a chamada (`inCall`), silenciar o microfone usa **soft-mute** (`audioSender.replaceTrack(null)`): nenhum áudio é enviado ao outro participante e a presença reporta `mic: false`, mas a captura local permanece ativa em espera para detectar fala silenciada (ao voltar ao lobby ou sair, a captura é encerrada). Se houver fala sustentada (~650 ms) com o microfone silenciado — detectada via VAD neural do RNNoise, `rmsOut` pós-DeepFilterNet3 ou heurística espectral adaptativa (300–3400 Hz) — aparece o pill **"Você está falando com o microfone silenciado"** com os botões **Ativar (M)** e dispensar (`×`), acompanhado de um aviso sonoro local (respeita o botão **Som** do chat, sem trafegar na rede).
 
 ## Notificações sonoras
 
@@ -60,7 +73,7 @@ O botão **Som** no chat controla também esses avisos; a preferência é salva 
 
 O canal P2P `notifications` é confiável e ordenado e envia somente uma string: `screen-started`, `board-opened` ou `youtube-opened`. Cada ação publica uma vez na origem, sem eco no recebimento, fila de envio ou replay na reconexão. O quadro confirma a transição real de fechado para aberto ao solicitante com `board-opened`; snapshots e pedidos concorrentes de um painel já aberto não repetem a confirmação. Avisos ocorridos sem canal P2P aberto não são entregues à outra pessoa posteriormente. Sem suporte a Web Audio, o navegador exibe uma mensagem em vez de tocar os avisos.
 
-Verificação: `npm run check`, `npm test`, `npm run test:browser` e `npm run test:browser:notifications`. Os testes de avisos cobrem envio/recebimento, ações próximas, reconexão, aberturas concorrentes do quadro, captura cancelada, áudio desativado e desbloqueio com um clique. O teste de navegador dos avisos requer Edge, usa dois participantes WebRTC na porta 3140 e simula a captura da tela com canvas; a seleção de tela do sistema e outros navegadores continuam sendo verificações manuais.
+Verificação: `npm run check`, `npm test`, `npm run test:browser`, `npm run test:browser:notifications` e `npm run test:browser:voice`. Os testes de avisos cobrem envio/recebimento, ações próximas, reconexão, aberturas concorrentes do quadro, captura cancelada, áudio desativado e desbloqueio com um clique. Os testes de navegador usam Edge (`voice-features.cjs` na porta `3141` e `activity-notifications.cjs` na porta `3140`) com mídia sintética; a seleção de tela do sistema e outros navegadores continuam sendo verificações manuais.
 
 ## Qualidade e diagnóstico
 
@@ -86,7 +99,7 @@ Na chamada, abra **YouTube**, cole um link ou ID de vídeo (o campo já vem com 
 - O tema (automático, claro ou escuro) é trocado pela entrada **Tema** do menu **Mais** na chamada ou pelo botão no canto do lobby; a escolha fica salva neste navegador. O volume do YouTube tem um controle compartilhado (vale para as duas pessoas) e um individual (só para você). A chamada sempre cabe na janela, sem rolagem da página.
 - O botão **Reconectar** (ícone de setas circulares, ao lado do status no cabeçalho da chamada) refaz a sinalização e a conexão P2P sem sair do lobby; fica vermelho quando a conexão está ruim.
 - A sinalização tenta reconectar com backoff limitado; o peer iniciador pode tentar ICE restart. Isso não garante recuperação em todas as redes; TURN pode ser necessário.
-- O TuPi não transmite áudio da aba/sistema durante compartilhamento de tela; apenas áudio do microfone. Áudio da captura de tela ainda não está implementado.
+- O compartilhamento de áudio da aba/sistema funciona no Chrome e no Edge marcando **Compartilhar áudio da tela** (e a opção de áudio na janela do navegador); o Firefox não oferece captura de áudio da tela, mas pode receber normalmente.
 - O navegador controla quais telas podem ser capturadas e pode bloquear autoplay até interação do usuário.
 - A CSP permite o player incorporado do YouTube. Outros domínios de mídia externos não estão autorizados.
 
@@ -126,13 +139,26 @@ TuPi/
 │   ├── assets/        # marca vetorial local
 │   ├── css/whiteboard.css # estilos exclusivos do quadro
 │   ├── js/            # UI, sinalização, WebRTC, mídia e chat
-│   │   └── features/whiteboard/ # index, view, renderer e export
-│   ├── index.html     # interface
-│   ├── style.css      # estilos responsivos
-│   └── app.js         # inicialização e ciclo de vida
+│   │   ├── features/
+│   │   │   ├── media.js           # captura, soft-mute, fila de sender e 4 perfis de áudio
+│   │   │   ├── noise-canceller.js # pipelines DeepFilterNet3 e RNNoise (AudioWorklet/WASM)
+│   │   │   ├── muted-speech.js    # detector de fala silenciada (VAD, rmsOut e espectral)
+│   │   │   ├── voice.js           # avatares, volume, medidores e aviso de fala silenciada
+│   │   │   └── whiteboard/        # index, view, renderer e export
+│   │   ├── vendor/                # bibliotecas, worklets e modelos WASM locais
+│   │   ├── index.html     # interface
+│   │   ├── style.css      # estilos responsivos
+│   │   └── app.js         # inicialização e ciclo de vida
+├── scripts/
+│   ├── build-vendor.js            # empacota vendor, extrai RNNoise WASM e gera .br/.gz
+│   ├── deepfilternet3-*.js        # shim, glue wasm-bindgen e AudioWorklet DF3
+│   └── rnnoise-worklet-entry.js   # AudioWorklet RNNoise 0.2
 ├── tests/
-│   ├── whiteboard.test.js # testes do backend
-│   └── browser/whiteboard.cjs # integração em duas sessões
+│   ├── voice-features.test.js     # testes unitários de ruído, soft-mute e detector
+│   ├── whiteboard.test.js         # testes do backend
+│   └── browser/
+│       ├── voice-features.cjs     # integração de voz, DF3 e fala silenciada
+│       └── whiteboard.cjs         # integração em duas sessões
 └── README.md
 ```
 
@@ -149,8 +175,9 @@ A interface usa [Phosphor Icons](https://phosphoricons.com/) (licença MIT), emp
 
 ## App instalável e offline (PWA)
 
-- `public/sw.js` guarda o app em cache (rede primeiro, cache como reserva): a tela do lobby abre mesmo sem internet, mas a chamada continua exigindo rede.
+- `public/sw.js` guarda o app em cache (`CACHE = 'tupi-shell-v9'`, rede primeiro com `{ ignoreVary: true }`): a tela do lobby abre mesmo sem internet, mas a chamada continua exigindo rede. Os modelos WASM sob demanda (`/vendor/deepfilternet3/` e `/vendor/rnnoise/`) ficam em um cache separado (`MODEL_CACHE = 'tupi-models-v1'`, **cache primeiro**), fora do `PRECACHE` inicial e preservado entre atualizações do shell.
 - `manifest.webmanifest` permite instalar o TuPi (**Mais > Instalar o TuPi**, quando o navegador oferecer) com ícone próprio.
+- `npm run vendor` empacota os worklets leves, extrai `rnnoise.wasm`, valida o SHA-256 dos assets do DeepFilterNet3 e pré-comprime `.wasm` em sidecars `.br`/`.gz` (ignorados pelo Git; se ausentes, `server.js` comprime on-the-fly).
 - Service Workers exigem HTTPS ou `localhost`. Ao incluir um arquivo novo no app, acrescente-o a `PRECACHE` em `sw.js` (o teste do servidor confere que todos existem) e, em mudanças grandes, troque `CACHE`.
 
 ## Conexão, chat e encerramento

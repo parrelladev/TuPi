@@ -14,3 +14,7 @@ test-results/
 
 # Grafo de conhecimento gerado pelo graphify.
 graphify-out/
+
+# Sidecars pré-comprimidos gerados por npm run vendor (servidor faz fallback on-the-fly se ausentes).
+public/vendor/**/*.wasm.br
+public/vendor/**/*.wasm.gz

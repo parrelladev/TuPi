@@ -15,7 +15,7 @@ Arquivos de UI: `public/index.html`, `public/style.css`, `public/js/fx.js`, `pub
 | Transições de tela | View Transitions API (nativa) | Lobby ↔ Chamada com fade | 0 |
 | Mostrar/ocultar | CSS `@starting-style` + `transition-behavior: allow-discrete` (nativo) | entrada e saída de qualquer elemento `.fx` | 0 |
 
-Os ícones do Phosphor ficam em `public/vendor/phosphor` (sem CDN, por causa da CSP `default-src 'self'`); o CSS gerado contém só os ícones que aparecem em `public/`, então use `npm run vendor` depois de adicionar um ícone novo. Os pacotes ficam em `devDependencies`. `npm run vendor` (`scripts/build-vendor.js`) gera `public/vendor/` (`open-props.css`, `motion.js`, `auto-animate.js`), que é versionado e servido pelo `server.js`. A CSP não mudou (`script-src 'self'`), porque nada vem de CDN. O Alpine.js não foi adotado: a lógica de UI continua em JS puro, sem avaliar expressões em tempo de execução.
+Os ícones do Phosphor ficam em `public/vendor/phosphor` (sem CDN, por causa da CSP `default-src 'self'`); o CSS gerado contém só os ícones que aparecem em `public/`, então use `npm run vendor` depois de adicionar um ícone novo. Os pacotes ficam em `devDependencies`. `npm run vendor` (`scripts/build-vendor.js`) gera `public/vendor/` (`open-props.css`, `motion.js`, `auto-animate.js`, os worklets leves `rnnoise-worklet.js` e `deepfilternet3-worklet.js`, extrai `rnnoise/rnnoise.wasm`, verifica o SHA-256 dos assets em `deepfilternet3/` e pré-comprime os `.wasm` em `.br`/`.gz` ignorados pelo Git). A CSP em `server.js` usa `script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com` para permitir apenas módulos WASM locais (sem CDN, sem `blob:` e sem COOP/COEP). O Alpine.js não foi adotado: a lógica de UI continua em JS puro, sem avaliar expressões em tempo de execução.
 
 Navegadores: Chrome/Edge 123+, Safari 17.5+, Firefox 129+ (por `light-dark()` e `allow-discrete`). Sem esses recursos o app funciona, só sem as animações de saída.
 
@@ -27,7 +27,8 @@ Navegadores: Chrome/Edge 123+, Safari 17.5+, Firefox 129+ (por `light-dark()` e 
 - Toda interação tem resposta visual: hover, pressão, foco, mudança de estado, entrada e saída.
 - Movimento com propósito: curto (150–600 ms), com mola nos controles e suave nos painéis.
 - Acessibilidade: `aria-*` preservados, `.sr-only`, foco visível roxo, `prefers-reduced-motion` desliga animações (CSS e JS).
-- Estados de mídia (mic, câmera, tela) continuam independentes e nunca ligam sozinhos.
+- Ao abrir o lobby, o TuPi tenta ativar o **microfone automaticamente** (silenciosamente se não houver permissão; desligar no lobby é respeitado ao entrar na chamada). Câmera e tela continuam independentes e manuais. No lobby há também a pílula `#lobbyNoiseSelect` para escolher o cancelamento de ruído (**IA Forte**, **IA Leve**, **Padrão** ou **Natural**), espelhada no menu **Mais** (`#noiseMenuBtn` e `#audioProfile`).
+- Durante a chamada, silenciar o microfone usa **soft-mute** (`data-mic="muted"`, estado `Microfone silenciado`): o envio de áudio é cortado, mas a captura fica em espera só para exibir o aviso flutuante `#mutedSpeechAlert` ("Você está falando com o microfone silenciado", com **Ativar (M)** e dispensar) e tocar um aviso sonoro local.
 
 ## 3. Tokens
 
@@ -353,7 +354,7 @@ Com `prefers-reduced-motion: reduce`: o CSS zera durações e repetições; `fx.
 | `mine` | `.message` | balão próprio |
 | `has-video` | `.person` | câmera ocupa o card; avatar some |
 
-Atributos de dados de `.person`: `data-speaking` (fala), `data-present` (convidado conectado), `data-mic` (microfone ligado), `data-muted` (silenciado por você). `--level` (0 a 1) é definido por `voice.js` em `.person`, `.avatar-mini` e `#micMeter`.
+Atributos de dados de `.person`: `data-speaking` (fala), `data-present` (convidado conectado), `data-mic` (`on`, `muted` ou `off`), `data-muted` (silenciado por você). `--level` (0 a 1) é definido por `voice.js` em `.person`, `.avatar-mini` e `#micMeter`.
 
 `data-tone` (`ok`, `wait`, `bad`) em `.status-chip` define a cor do ponto de status. `data-enter` marca elementos animados na entrada.
 
@@ -370,7 +371,10 @@ Atributos de dados de `.person`: `data-speaking` (fala), `data-present` (convida
 | `public/js/theme.js` | botão de tema: alterna automático, claro e escuro e salva a escolha |
 | `public/js/features/avatars.js` | lista dos 30 avatares, nomes e persistência da escolha |
 | `public/js/features/presence.js` | canal de dados `presence` (avatar e estado de mic, câmera e tela) |
-| `public/js/features/voice.js` | cards, controles de voz, seletor de avatar, detecção de fala e volume |
+| `public/js/features/media.js` | captura de mídia, 4 perfis de ruído, soft-mute e fila serializada de envio |
+| `public/js/features/noise-canceller.js` | pipelines DeepFilterNet3 e RNNoise (AudioWorklet/WASM), SIMD128 e suspensão ociosa |
+| `public/js/features/muted-speech.js` | detector de fala silenciada (VAD neural, `rmsOut` pós-DF3 e banda vocal) |
+| `public/js/features/voice.js` | cards, controles de voz, seletor de avatar, detecção de fala, aviso `#mutedSpeechAlert` e volume |
 | `public/js/core/peer.js` | cria e roteia o canal `presence` |
 | demais `public/js/features/*` e `public/js/core/*` | lógica P2P, sem mudanças de comportamento |
 | `public/vendor/*` | bibliotecas empacotadas por `npm run vendor` |

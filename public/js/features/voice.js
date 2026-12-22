@@ -14,12 +14,15 @@ class Meter {
     this.source = null;
     this.analyser = null;
     this.data = null;
+    this.freqData = null;
+    this.rms = 0;
+    this.voiceBandRatio = 0;
     this.level = 0;
     this.speaking = false;
     this.lastLoud = 0;
   }
 
-  read(context, now) {
+  read(context, now, { needVoiceBand = false } = {}) {
     const stream = this.getStream();
     const tracks = stream ? stream.getAudioTracks().filter(track => track.readyState === 'live') : [];
     const key = tracks.map(track => track.id).join(',');
@@ -38,12 +41,32 @@ class Meter {
       }
     }
     let raw = 0;
+    let rms = 0;
+    let voiceBandRatio = 0;
     if (this.analyser) {
       this.analyser.getByteTimeDomainData(this.data);
       let sum = 0;
       for (const value of this.data) { const x = (value - 128) / 128; sum += x * x; }
-      raw = Math.min(1, Math.sqrt(sum / this.data.length) * 6);
+      rms = Math.sqrt(sum / this.data.length);
+      raw = Math.min(1, rms * 6);
+      if (needVoiceBand) {
+        if (!this.freqData) this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
+        this.analyser.getByteFrequencyData(this.freqData);
+        const binHz = context.sampleRate / this.analyser.fftSize;
+        const lo = Math.max(1, Math.floor(300 / binHz));
+        const hi = Math.min(this.freqData.length - 1, Math.ceil(3400 / binHz));
+        let total = 0;
+        let voice = 0;
+        for (let i = 1; i < this.freqData.length; i++) {
+          const energy = this.freqData[i] * this.freqData[i];
+          total += energy;
+          if (i >= lo && i <= hi) voice += energy;
+        }
+        voiceBandRatio = total > 0 ? voice / total : 0;
+      }
     }
+    this.rms = rms;
+    this.voiceBandRatio = voiceBandRatio;
     this.level = Math.max(raw, this.level * 0.82);
     if (this.level > SPEAK_ON) { this.speaking = true; this.lastLoud = now; }
     else if (this.speaking && this.level < SPEAK_OFF && now - this.lastLoud > HOLD_MS) this.speaking = false;
@@ -52,16 +75,20 @@ class Meter {
 
   dispose() {
     try { this.source?.disconnect(); } catch { /* já desconectado */ }
-    this.source = this.analyser = this.data = null;
+    this.source = this.analyser = this.data = this.freqData = null;
+    this.rms = 0;
+    this.voiceBandRatio = 0;
     this.level = 0;
     this.speaking = false;
   }
 }
 
 export class Voice {
-  constructor(ui, media) {
+  constructor(ui, media, { mutedSpeechDetector = null, onMutedSpeechAlert = null } = {}) {
     this.ui = ui;
     this.media = media;
+    this.mutedSpeechDetector = mutedSpeechDetector;
+    this.onMutedSpeechAlert = onMutedSpeechAlert;
     this.$ = ui.$;
     this.avatarId = loadAvatarId();
     this.customName = loadCustomName();
@@ -72,6 +99,7 @@ export class Voice {
     this.lastTick = 0;
     this.settings = this.loadSettings();
     this.output = { key: '', nodes: null, left: 0, right: 0, makeup: 1, active: false, blocked: false };
+    this.lastLevels = new Map();
     this.meters = {
       local: new Meter(() => this.media.micStream),
       remote: new Meter(() => this.$('remoteAudio').srcObject)
@@ -86,6 +114,7 @@ export class Voice {
     ui.onLocalMedia(() => this.renderStates());
     const resume = () => {
       if (this.context?.state === 'suspended') void this.context.resume();
+      this.media.noiseCanceller?.resumeIfNeeded?.();
       if (this.output.blocked) this.$('voiceOut').play().then(() => { this.output.blocked = false; }).catch(() => {});
     };
     document.addEventListener('pointerdown', resume);
@@ -204,6 +233,11 @@ export class Voice {
     this.$('voiceMicBtn').addEventListener('click', () => this.$('micBtn').click());
     this.$('lobbyMicBtn').addEventListener('click', () => this.$('micBtn').click());
     this.$('lobbyCamBtn').addEventListener('click', () => this.$('cameraBtn').click());
+    this.$('mutedSpeechUnmuteBtn')?.addEventListener('click', () => { if (this.media.isMicMuted()) this.$('micBtn').click(); });
+    this.$('mutedSpeechDismissBtn')?.addEventListener('click', () => {
+      this.mutedSpeechDetector?.dismiss(performance.now());
+      this.setMutedSpeechVisible(false);
+    });
     const volume = this.$('remoteVolume');
     volume.addEventListener('input', () => {
       this.settings.volume = Number(volume.value);
@@ -356,36 +390,63 @@ export class Voice {
     if (active !== output.active) { output.active = active; this.applyVolume(); }
   }
 
+  setMutedSpeechVisible(visible) {
+    const alert = this.$('mutedSpeechAlert');
+    if (alert) alert.classList.toggle('hidden', !visible);
+  }
+
   renderStates() {
-    const micOn = Boolean(this.media.micStream);
+    const micOn = this.media.isMicActive();
+    const micMuted = this.media.isMicMuted();
     const mic = this.$('voiceMicBtn');
     mic.setAttribute('aria-pressed', String(micOn));
-    mic.setAttribute('aria-label', micOn ? 'Desligar microfone' : 'Ativar microfone');
-    this.$('personLocal').dataset.mic = micOn ? 'on' : 'off';
+    mic.setAttribute('aria-label', micOn ? 'Silenciar microfone' : 'Ativar microfone');
+    this.$('personLocal').dataset.mic = micOn ? 'on' : micMuted ? 'muted' : 'off';
     const lobbyMic = this.$('lobbyMicBtn');
     lobbyMic.setAttribute('aria-pressed', String(micOn));
     lobbyMic.setAttribute('aria-label', micOn ? 'Desligar microfone' : 'Ativar microfone');
     this.$('lobbyPreview').dataset.mic = micOn ? 'on' : 'off';
     this.$('personRemote').dataset.mic = this.remote?.mic ? 'on' : 'off';
     this.$('personRemote').dataset.muted = String(this.settings.muted);
+    if (!this.media.inCall || !micMuted) {
+      this.mutedSpeechDetector?.reset();
+      this.setMutedSpeechVisible(false);
+    }
     this.paintStates();
   }
 
   paintStates() {
     const local = this.meters.local;
     const remote = this.meters.remote;
-    const micOn = Boolean(this.media.micStream);
-    this.$('stateLocal').textContent = !micOn ? 'Microfone desligado' : local.speaking ? 'Falando' : 'Ouvindo';
+    const micOn = this.media.isMicActive();
+    const micMuted = this.media.isMicMuted();
+    const stateLocal = this.$('stateLocal');
+    if (micMuted) {
+      stateLocal.textContent = 'Microfone silenciado';
+      stateLocal.title = 'Seu áudio não está sendo enviado. O microfone fica em espera só para avisar se você falar silenciado.';
+    } else {
+      stateLocal.textContent = !micOn ? 'Microfone desligado' : local.speaking ? 'Falando' : 'Ouvindo';
+      stateLocal.removeAttribute('title');
+    }
     const present = Boolean(this.remote);
     this.$('stateRemote').textContent = !present ? 'Aguardando outra pessoa' : this.settings.muted ? 'Silenciado por você' : !this.remote.mic ? 'Microfone desligado' : remote.speaking ? 'Falando' : 'Ouvindo';
+  }
+
+  setLevelVar(id, value) {
+    if (this.lastLevels.get(id) === value) return;
+    this.lastLevels.set(id, value);
+    this.$(id).style.setProperty('--level', value);
   }
 
   tick(now) {
     this.frame = requestAnimationFrame(next => this.tick(next));
     if (now - this.lastTick < 33) return;
     this.lastTick = now;
-    const hasAudio = this.media.micStream || this.$('remoteAudio').srcObject;
-    if (!hasAudio && !this.meters.local.level && !this.meters.remote.level) return;
+    const hasAudio = this.media.isMicCapturing() || this.$('remoteAudio').srcObject;
+    if (!hasAudio && !this.meters.local.level && !this.meters.remote.level) {
+      if (!this.output.nodes && this.context?.state === 'running') this.context.suspend().catch(() => {});
+      return;
+    }
     if (!this.context) {
       const AudioContext = window.AudioContext || window.webkitAudioContext;
       if (!AudioContext) return;
@@ -397,23 +458,54 @@ export class Voice {
       return;
     }
     this.updateOutput();
+    const mutedInCall = Boolean(this.media.inCall && this.media.isMicMuted());
+    const remoteMeter = this.meters.remote.read(this.context, now);
+    const telemetry = mutedInCall
+      ? (this.media.getSpeechTelemetry?.(now) || { vad: 0, rms: 0, rmsOut: 0, vadFresh: false, rmsOutFresh: false })
+      : null;
+    const needVoiceBand = Boolean(
+      mutedInCall &&
+      !telemetry.vadFresh &&
+      !telemetry.rmsOutFresh &&
+      !(this.media.audioProfile === 'natural' && remoteMeter.speaking)
+    );
+    const localMeter = this.meters.local.read(this.context, now, { needVoiceBand });
+    const inCall = Boolean(this.media.inCall);
     const sides = [
-      ['local', this.meters.local.read(this.context, now), ['personLocal', 'lobbyPreview']],
-      ['remote', this.meters.remote.read(this.context, now), ['personRemote']]
+      ['local', localMeter, inCall ? ['personLocal'] : ['lobbyPreview']],
+      ['remote', remoteMeter, inCall ? ['personRemote'] : []]
     ];
     let changed = false;
     for (const [side, meter, ids] of sides) {
-      const speaking = meter.speaking && (side === 'local' ? Boolean(this.media.micStream) : Boolean(this.remote?.mic));
-      const level = speaking ? meter.level : 0;
+      const speaking = meter.speaking && (side === 'local' ? this.media.isMicActive() : Boolean(this.remote?.mic));
+      const level = speaking ? meter.level.toFixed(3) : '0.000';
       for (const id of ids) {
+        this.setLevelVar(id, level);
         const element = this.$(id);
-        element.style.setProperty('--level', level.toFixed(3));
         if (element.dataset.speaking !== String(speaking)) { element.dataset.speaking = String(speaking); changed = true; }
       }
     }
-    const micLevel = (this.media.micStream ? this.meters.local.level : 0).toFixed(3);
-    this.$('micMeter').style.setProperty('--level', micLevel);
-    this.$('lobbyMeter').style.setProperty('--level', micLevel);
+    const micLevel = (this.media.isMicActive() ? localMeter.level : 0).toFixed(3);
+    this.setLevelVar(inCall ? 'micMeter' : 'lobbyMeter', micLevel);
+    if (this.mutedSpeechDetector && (mutedInCall || this.mutedSpeechDetector.visible)) {
+      const t = telemetry || { vad: 0, rms: 0, rmsOut: 0, vadFresh: false, rmsOutFresh: false };
+      const alert = this.mutedSpeechDetector.update({
+        now,
+        mutedInCall,
+        rms: (t.vadFresh || t.rmsOutFresh) ? t.rms : localMeter.rms,
+        voiceBandRatio: localMeter.voiceBandRatio,
+        vad: t.vad,
+        vadFresh: t.vadFresh,
+        rmsOut: t.rmsOut,
+        rmsOutFresh: t.rmsOutFresh,
+        remoteSpeaking: remoteMeter.speaking,
+        audioProfile: this.media.audioProfile
+      });
+      if (alert.changed) {
+        this.setMutedSpeechVisible(alert.visible);
+        if (alert.visible) this.onMutedSpeechAlert?.();
+      }
+    }
     if (changed) this.paintStates();
   }
 }

@@ -12,7 +12,7 @@ export class Presence {
   }
 
   localState() {
-    return { t: 'state', avatar: this.voice.avatarId, name: this.voice.name, mic: Boolean(this.media.micStream), camera: Boolean(this.media.cameraStream), screen: Boolean(this.media.screenStream), screenAudio: this.media.hasScreenAudio() };
+    return { t: 'state', avatar: this.voice.avatarId, name: this.voice.name, mic: this.media.isMicActive(), camera: Boolean(this.media.cameraStream), screen: Boolean(this.media.screenStream), screenAudio: this.media.hasScreenAudio() };
   }
 
   attach(channel) {

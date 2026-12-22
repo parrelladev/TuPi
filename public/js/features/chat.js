@@ -92,10 +92,10 @@ export class Chat {
     } catch { this.ui.setNotificationAudioBlocked(this.soundEnabled); return false; }
   }
 
-  // Mensagem, arquivo, chegada à chamada ou início/abertura de uma atividade.
+  // Mensagem, arquivo, chegada à chamada, abertura de uma atividade ou fala com microfone silenciado.
   async playNotification(kind = 'message') {
     if (!this.soundEnabled || !await this.unlockAudio() || !this.soundEnabled) return;
-    const notes = { message: [740, 988], file: [660, 880, 1175], arrival: [523, 659, 784, 1047], activity: [587, 784, 988] }[kind] || [740, 988];
+    const notes = { message: [740, 988], file: [660, 880, 1175], arrival: [523, 659, 784, 1047], activity: [587, 784, 988], 'muted-speech': [520, 392] }[kind] || [740, 988];
     try {
       const context = this.audioContext;
       const step = kind === 'arrival' ? 0.12 : 0.09;

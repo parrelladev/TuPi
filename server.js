@@ -3,6 +3,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { WebSocketServer, WebSocket } = require('ws');
 
 // Load the local .env file without an extra dependency. Existing process
@@ -32,8 +33,151 @@ const activeSocketsByIp = new Map();
 const MAX_CONNECTIONS_PER_IP = 12;
 const MAX_CONNECTIONS = 200;
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
-const CSP = "default-src 'self'; script-src 'self' https://www.youtube.com; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; media-src 'self' blob: https:; connect-src 'self' ws: wss: https://www.youtube.com stun: stuns: turn: turns:; frame-src https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
-const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json' };
+const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; media-src 'self' blob: https:; connect-src 'self' ws: wss: https://www.youtube.com stun: stuns: turn: turns:; frame-src https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json', '.wasm': 'application/wasm', '.gz': 'application/gzip' };
+const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.svg', '.webmanifest', '.wasm', '.json']);
+const MIN_COMPRESS_BYTES = 1024;
+const STATIC_FILES = {
+  '/': 'index.html',
+  '/index.html': 'index.html',
+  '/app.js': 'app.js',
+  '/sw.js': 'sw.js',
+  '/manifest.webmanifest': 'manifest.webmanifest',
+  '/assets/icon-192.png': 'assets/icon-192.png',
+  '/assets/icon-512.png': 'assets/icon-512.png',
+  '/style.css': 'style.css',
+  '/assets/tupi-claro.svg': 'assets/tupi-claro.svg',
+  '/assets/tupi-escuro.svg': 'assets/tupi-escuro.svg',
+  '/assets/tupi-simbolo.svg': 'assets/tupi-simbolo.svg',
+  '/assets/tupi-claro.png': 'assets/tupi-claro.png',
+  '/assets/tupi-escuro.png': 'assets/tupi-escuro.png',
+  '/assets/favicon.ico': 'assets/favicon.ico',
+  '/js/ui.js': 'js/ui.js',
+  '/js/core/signaling.js': 'js/core/signaling.js',
+  '/js/core/peer.js': 'js/core/peer.js',
+  '/js/core/quality.js': 'js/core/quality.js',
+  '/js/core/stats.js': 'js/core/stats.js',
+  '/js/core/diagnostics.js': 'js/core/diagnostics.js',
+  '/js/core/diagnostics-runner.js': 'js/core/diagnostics-runner.js',
+  '/js/features/whiteboard/index.js': 'js/features/whiteboard/index.js',
+  '/js/features/whiteboard/view.js': 'js/features/whiteboard/view.js',
+  '/js/features/whiteboard/renderer.js': 'js/features/whiteboard/renderer.js',
+  '/js/features/whiteboard/export.js': 'js/features/whiteboard/export.js',
+  '/css/stage-layout.css': 'css/stage-layout.css',
+  '/js/features/stage-layout.js': 'js/features/stage-layout.js',
+  '/css/whiteboard.css': 'css/whiteboard.css',
+  '/js/features/chat.js': 'js/features/chat.js',
+  '/js/features/activity-notifications.js': 'js/features/activity-notifications.js',
+  '/js/features/files.js': 'js/features/files.js',
+  '/js/features/stream-save.js': 'js/features/stream-save.js',
+  '/js/features/youtube.js': 'js/features/youtube.js',
+  '/js/features/media.js': 'js/features/media.js',
+  '/js/fx.js': 'js/fx.js',
+  '/js/theme.js': 'js/theme.js',
+  '/js/theme-boot.js': 'js/theme-boot.js',
+  '/js/features/avatars.js': 'js/features/avatars.js',
+  '/js/features/presence.js': 'js/features/presence.js',
+  '/js/features/voice.js': 'js/features/voice.js',
+  '/js/features/speaker.js': 'js/features/speaker.js',
+  '/js/features/notifier.js': 'js/features/notifier.js',
+  '/js/features/screen.js': 'js/features/screen.js',
+  '/js/features/noise-canceller.js': 'js/features/noise-canceller.js',
+  '/js/features/muted-speech.js': 'js/features/muted-speech.js',
+  '/vendor/open-props.css': 'vendor/open-props.css',
+  '/vendor/motion.js': 'vendor/motion.js',
+  '/vendor/auto-animate.js': 'vendor/auto-animate.js',
+  '/vendor/rnnoise-worklet.js': 'vendor/rnnoise-worklet.js',
+  '/vendor/rnnoise/rnnoise.wasm': 'vendor/rnnoise/rnnoise.wasm',
+  '/vendor/deepfilternet3-worklet.js': 'vendor/deepfilternet3-worklet.js',
+  '/vendor/deepfilternet3/pkg/df_bg.wasm': 'vendor/deepfilternet3/pkg/df_bg.wasm',
+  '/vendor/deepfilternet3/models/DeepFilterNet3_onnx.tar.gz': 'vendor/deepfilternet3/models/DeepFilterNet3_onnx.tar.gz'
+};
+
+function pickEncoding(req, ext, size) {
+  if (!COMPRESSIBLE_EXTS.has(ext) || size < MIN_COMPRESS_BYTES) return 'identity';
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (/\bbr\b/i.test(accept)) return 'br';
+  if (/\bgzip\b/i.test(accept)) return 'gzip';
+  return 'identity';
+}
+
+function sendStatic(req, res, urlPath, file) {
+  const ext = path.extname(file);
+  const fullPath = path.join(PUBLIC, file);
+  const isImmutable = ext === '.wasm' || ext === '.gz';
+  const isDailyCache = ext === '.woff2' || urlPath === '/vendor/rnnoise-worklet.js' || urlPath === '/vendor/deepfilternet3-worklet.js';
+  const cacheControl = isImmutable ? 'public, max-age=31536000, immutable' : isDailyCache ? 'public, max-age=86400' : 'no-cache';
+
+  fs.stat(fullPath, (err, stat) => {
+    if (err || !stat.isFile()) {
+      res.writeHead(err?.code === 'ENOENT' ? 404 : 500);
+      res.end(err?.code === 'ENOENT' ? 'Not found' : 'Server error');
+      return;
+    }
+    const compressible = COMPRESSIBLE_EXTS.has(ext) && stat.size >= MIN_COMPRESS_BYTES;
+    const encoding = pickEncoding(req, ext, stat.size);
+    const sidecarPath = encoding !== 'identity' ? `${fullPath}.${encoding === 'br' ? 'br' : 'gz'}` : null;
+
+    const finish = (sendPath, sendSize, contentEncoding) => {
+      const etag = `W/"${stat.size}-${Math.trunc(stat.mtimeMs).toString(36)}-${encoding}"`;
+      const headers = {
+        'Content-Type': types[ext],
+        'Cache-Control': cacheControl,
+        'ETag': etag
+      };
+      if (compressible) headers['Vary'] = 'Accept-Encoding';
+      if (contentEncoding) headers['Content-Encoding'] = contentEncoding;
+      if (sendSize != null) headers['Content-Length'] = sendSize;
+
+      const ifNoneMatch = String(req.headers['if-none-match'] || '');
+      if (ifNoneMatch && ifNoneMatch.split(',').some(tag => tag.trim() === etag || tag.trim() === '*')) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+      if (req.method === 'HEAD') {
+        res.writeHead(200, headers);
+        res.end();
+        return;
+      }
+
+      res.writeHead(200, headers);
+      const stream = fs.createReadStream(sendPath);
+      const useOnTheFly = contentEncoding && sendPath === fullPath;
+      const compressor = useOnTheFly
+        ? (contentEncoding === 'br'
+            ? zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: stat.size } })
+            : zlib.createGzip({ level: 6 }))
+        : null;
+
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          stream.destroy();
+          compressor?.destroy();
+        }
+      });
+      stream.on('error', () => { compressor?.destroy(); if (!res.headersSent) res.writeHead(500); res.end(); });
+      if (compressor) {
+        compressor.on('error', () => { stream.destroy(); res.end(); });
+        stream.pipe(compressor).pipe(res);
+      } else {
+        stream.pipe(res);
+      }
+    };
+
+    if (sidecarPath) {
+      fs.stat(sidecarPath, (sideErr, sideStat) => {
+        if (!sideErr && sideStat.isFile() && sideStat.mtimeMs >= stat.mtimeMs) {
+          finish(sidecarPath, sideStat.size, encoding);
+        } else {
+          finish(fullPath, null, encoding);
+        }
+      });
+    } else {
+      finish(fullPath, stat.size, null);
+    }
+  });
+}
 
 // Avatares (SVG): lista fixa montada na inicialização, sem aceitar caminhos arbitrários.
 const avatarFiles = new Map();
@@ -106,62 +250,10 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ iceServers })); return;
   }
-  if (req.method !== 'GET') { res.writeHead(405); res.end('Method not allowed'); return; }
-  const files = {
-    '/': 'index.html',
-    '/index.html': 'index.html',
-    '/app.js': 'app.js',
-    '/sw.js': 'sw.js',
-    '/manifest.webmanifest': 'manifest.webmanifest',
-    '/assets/icon-192.png': 'assets/icon-192.png',
-    '/assets/icon-512.png': 'assets/icon-512.png',
-    '/style.css': 'style.css',
-    '/assets/tupi-claro.svg': 'assets/tupi-claro.svg',
-    '/assets/tupi-escuro.svg': 'assets/tupi-escuro.svg',
-    '/assets/tupi-simbolo.svg': 'assets/tupi-simbolo.svg',
-    '/assets/tupi-claro.png': 'assets/tupi-claro.png',
-    '/assets/tupi-escuro.png': 'assets/tupi-escuro.png',
-    '/assets/favicon.ico': 'assets/favicon.ico',
-    '/js/ui.js': 'js/ui.js',
-    '/js/core/signaling.js': 'js/core/signaling.js',
-    '/js/core/peer.js': 'js/core/peer.js',
-    '/js/core/quality.js': 'js/core/quality.js',
-    '/js/core/stats.js': 'js/core/stats.js',
-    '/js/core/diagnostics.js': 'js/core/diagnostics.js',
-    '/js/core/diagnostics-runner.js': 'js/core/diagnostics-runner.js',
-    '/js/features/whiteboard/index.js': 'js/features/whiteboard/index.js',
-    '/js/features/whiteboard/view.js': 'js/features/whiteboard/view.js',
-    '/js/features/whiteboard/renderer.js': 'js/features/whiteboard/renderer.js',
-    '/js/features/whiteboard/export.js': 'js/features/whiteboard/export.js',
-    '/css/stage-layout.css': 'css/stage-layout.css',
-    '/js/features/stage-layout.js': 'js/features/stage-layout.js',
-    '/css/whiteboard.css': 'css/whiteboard.css',
-    '/js/features/chat.js': 'js/features/chat.js',
-    '/js/features/activity-notifications.js': 'js/features/activity-notifications.js',
-    '/js/features/files.js': 'js/features/files.js',
-    '/js/features/stream-save.js': 'js/features/stream-save.js',
-    '/js/features/youtube.js': 'js/features/youtube.js',
-    '/js/features/media.js': 'js/features/media.js',
-    '/js/fx.js': 'js/fx.js',
-    '/js/theme.js': 'js/theme.js',
-    '/js/theme-boot.js': 'js/theme-boot.js',
-    '/js/features/avatars.js': 'js/features/avatars.js',
-    '/js/features/presence.js': 'js/features/presence.js',
-    '/js/features/voice.js': 'js/features/voice.js',
-    '/js/features/speaker.js': 'js/features/speaker.js',
-    '/js/features/notifier.js': 'js/features/notifier.js',
-    '/js/features/screen.js': 'js/features/screen.js',
-    '/vendor/open-props.css': 'vendor/open-props.css',
-    '/vendor/motion.js': 'vendor/motion.js',
-    '/vendor/auto-animate.js': 'vendor/auto-animate.js'
-  };
-  const file = files[url.pathname] || avatarFiles.get(url.pathname);
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end('Method not allowed'); return; }
+  const file = STATIC_FILES[url.pathname] || avatarFiles.get(url.pathname);
   if (!file) { res.writeHead(404); res.end('Not found'); return; }
-  fs.readFile(path.join(PUBLIC, file), (err, body) => {
-    if (err) { res.writeHead(500); res.end('Server error'); return; }
-    res.writeHead(200, { 'Content-Type': types[path.extname(file)], 'Cache-Control': path.extname(file) === '.woff2' ? 'public, max-age=86400' : 'no-store' });
-    res.end(body);
-  });
+  sendStatic(req, res, url.pathname, file);
 });
 
 const wss = new WebSocketServer({ server, path: '/signal', maxPayload: MAX_PAYLOAD, perMessageDeflate: false, verifyClient: ({ origin, req }, done) => {
