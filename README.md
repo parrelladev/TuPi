@@ -54,14 +54,14 @@ HOST=127.0.0.1 PORT=3000 npm start
 
 ## Cancelamento de ruído e aviso de fala silenciada
 
-O cancelamento de ruído roda **100% no navegador de cada participante** via `AudioWorklet` + WebAssembly (sem envio de áudio ao servidor). Na interface há apenas um botão **Ligado / Desligado** (salvo em `tupi-audio-profile`) no **lobby** e em **Mais > Cancelamento de ruído**, trocando na hora sem cortar o áudio nem desligar o cancelamento de eco (AEC) ou o ganho automático:
+O cancelamento de ruído roda **100% no navegador de cada participante** via `AudioWorklet` + WebAssembly (sem envio de áudio ao servidor). Na interface há apenas um botão **Ligado / Desligado** (salvo em `tupi-audio-profile`) no **lobby** e em **Mais > Cancelamento de ruído**, trocando na hora sem cortar o áudio nem desligar o cancelamento de eco (AEC), além do botão **Testar microfone (3s)** (`mic-test.js`) no lobby e em **Mais > Dispositivos e áudio** para gravar e ouvir a faixa já filtrada sem microfonia:
 
-- **Ligado (`on`, padrão):** seleciona automaticamente o melhor motor disponível — [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) (build SIMD128 `workadventure/noise-suppression`, MIT/Apache-2.0, assets locais em `public/vendor/deepfilternet3/`) em desktops com suporte a WASM SIMD128 (abrindo rápido com RNNoise enquanto carrega em segundo plano e fazendo *hot-swap* sem corte, com *watchdog* de CPU que rebaixa para RNNoise na sessão se houver sobrecarga), **RNNoise 0.2** (`@jitsi/rnnoise-wasm`, `public/vendor/rnnoise/rnnoise.wasm`) em celulares/dispositivos modestos, e supressão nativa do navegador como fallback final.
+- **Ligado (`on`, padrão):** seleciona automaticamente o melhor motor disponível — [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) (build SIMD128 `workadventure/noise-suppression`, MIT/Apache-2.0, assets locais em `public/vendor/deepfilternet3/`, com *post-filter*, *PauseGate* e resampler interno para qualquer `sampleRate` nativo, como `96 kHz` no Windows/Firefox) em desktops com suporte a WASM SIMD128 (abrindo rápido com RNNoise enquanto carrega em segundo plano e fazendo *hot-swap* sem corte, com *watchdog* de CPU que rebaixa para RNNoise na sessão se houver sobrecarga), **RNNoise 0.2** (`@jitsi/rnnoise-wasm`, `public/vendor/rnnoise/rnnoise.wasm`) em celulares/dispositivos modestos, e supressão nativa do navegador como fallback final. Com a IA ativa, o `autoGainControl` fica desligado para não amplificar ruído ou eco residual nas pausas.
 - **Desligado (`off`):** remove o cancelamento de ruído (envia a faixa bruta), mas mantém `echoCancellation: true` e `autoGainControl: true` para evitar retorno/eco.
 
-Enquanto a pessoa está no lobby (`!inCall`), o contexto Web Audio do filtro fica suspenso (0% de CPU de inferência); ao iniciar a chamada, retoma em milissegundos. O `AudioContext` também é suspenso automaticamente quando desligado ou com o microfone parado.
+Enquanto a aba do lobby está em segundo plano (`document.hidden && !inCall`), ou quando desligado / com o microfone parado, o contexto Web Audio do filtro fica suspenso (0% de CPU de inferência). Com o lobby visível ele permanece ativo para o medidor e o teste de 3 s refletirem o áudio já filtrado; ao iniciar a chamada, segue ativo continuamente.
 
-Para preservar o cancelador de eco **AEC3** do navegador, a voz do convidado toca **direto no `<audio id="remoteAudio">`** de `0%` a `100%` (sem compressor nem latência extra). O roteamento Web Audio (`voiceOut`) só entra sob demanda quando o volume passa de `100%` (boost até `200%`) ou quando um monitor passivo detecta fonte estéreo tocando em apenas um lado.
+Para preservar o cancelador de eco **AEC3** do navegador, a voz do convidado toca **100% direto no `<audio id="remoteAudio">`** de `0%` a `100%`, sem nenhum `AudioContext` encostando na saída (o medidor visual remoto usa `RTCRtpReceiver.getSynchronizationSources()`). O roteamento Web Audio (`voiceOut`) só entra sob demanda quando o volume passa de `100%` (boost até `200%`).
 
 Durante a chamada (`inCall`), silenciar o microfone usa **soft-mute** (`audioSender.replaceTrack(null)`): nenhum áudio é enviado ao outro participante e a presença reporta `mic: false`, mas a captura local permanece ativa em espera para detectar fala silenciada (ao voltar ao lobby ou sair, a captura é encerrada). Se houver fala sustentada (~650 ms) com o microfone silenciado — detectada via VAD neural do RNNoise, `rmsOut` pós-DeepFilterNet3 ou heurística espectral adaptativa (300–3400 Hz) — aparece o pill **"Você está falando com o microfone silenciado"** com os botões **Ativar (M)** e dispensar (`×`), acompanhado de um aviso sonoro local (respeita o botão **Som** do chat, sem trafegar na rede).
 
@@ -143,6 +143,7 @@ TuPi/
 │   │   │   ├── media.js           # captura, soft-mute, fila de sender e 4 perfis de áudio
 │   │   │   ├── noise-canceller.js # pipelines DeepFilterNet3 e RNNoise (AudioWorklet/WASM)
 │   │   │   ├── muted-speech.js    # detector de fala silenciada (VAD, rmsOut e espectral)
+│   │   │   ├── mic-test.js        # grava 3 s da faixa pós-filtro e reproduz localmente
 │   │   │   ├── voice.js           # avatares, volume, medidores e aviso de fala silenciada
 │   │   │   └── whiteboard/        # index, view, renderer e export
 │   │   ├── vendor/                # bibliotecas, worklets e modelos WASM locais
@@ -175,7 +176,7 @@ A interface usa [Phosphor Icons](https://phosphoricons.com/) (licença MIT), emp
 
 ## App instalável e offline (PWA)
 
-- `public/sw.js` guarda o app em cache (`CACHE = 'tupi-shell-v10'`, rede primeiro com `{ ignoreVary: true }`): a tela do lobby abre mesmo sem internet, mas a chamada continua exigindo rede. Os modelos WASM sob demanda (`/vendor/deepfilternet3/` e `/vendor/rnnoise/`) ficam em um cache separado (`MODEL_CACHE = 'tupi-models-v1'`, **cache primeiro**), fora do `PRECACHE` inicial e preservado entre atualizações do shell.
+- `public/sw.js` guarda o app em cache (`CACHE = 'tupi-shell-v12'`, rede primeiro com `{ ignoreVary: true }`): a tela do lobby abre mesmo sem internet, mas a chamada continua exigindo rede. Os modelos WASM sob demanda (`/vendor/deepfilternet3/` e `/vendor/rnnoise/`) ficam em um cache separado (`MODEL_CACHE = 'tupi-models-v1'`, **cache primeiro**), fora do `PRECACHE` inicial e preservado entre atualizações do shell.
 - `manifest.webmanifest` permite instalar o TuPi (**Mais > Instalar o TuPi**, quando o navegador oferecer) com ícone próprio.
 - `npm run vendor` empacota os worklets leves, extrai `rnnoise.wasm`, valida o SHA-256 dos assets do DeepFilterNet3 e pré-comprime `.wasm` em sidecars `.br`/`.gz` (ignorados pelo Git; se ausentes, `server.js` comprime on-the-fly).
 - Service Workers exigem HTTPS ou `localhost`. Ao incluir um arquivo novo no app, acrescente-o a `PRECACHE` em `sw.js` (o teste do servidor confere que todos existem) e, em mudanças grandes, troque `CACHE`.

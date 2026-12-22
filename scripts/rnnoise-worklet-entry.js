@@ -1,5 +1,5 @@
+const MODEL_SAMPLE_RATE = 48000;
 const FRAME_SIZE = 480; // 10 ms @ 48 kHz
-const QUANTUM_SIZE = 128;
 const PRIME_SAMPLES = FRAME_SIZE - 32; // gcd(480, 128) = 32 -> 448 evita os 2 underflows iniciais sem latência extra
 const PCM_SCALE = 32768;
 const INV_PCM_SCALE = 1 / PCM_SCALE;
@@ -7,7 +7,8 @@ const RING_SIZE = 4096;
 const RING_MASK = RING_SIZE - 1;
 const TELEMETRY_INTERVAL = 5; // frames (~50 ms)
 
-// Instância WASM compartilhada na thread de áudio: evita realocar 16 MiB de memória ao trocar microfone/perfil.
+// Módulo e instância WASM compartilhados na thread de áudio: evita realocar 16 MiB ao trocar microfone/perfil.
+let cachedRnnoiseModule = null;
 let sharedRuntime = null;
 
 function getRuntime(wasmModule) {
@@ -79,10 +80,11 @@ class RingBuffer {
   }
 
   prime(samples) {
-    this.data.fill(0, 0, samples);
+    const n = Math.min(samples, RING_SIZE);
+    this.data.fill(0, 0, n);
     this.read = 0;
-    this.write = samples & RING_MASK;
-    this.count = samples;
+    this.write = n & RING_MASK;
+    this.count = n;
   }
 
   pushBlock(src, len = src.length) {
@@ -100,8 +102,7 @@ class RingBuffer {
     this.count += len;
   }
 
-  pullBlock(dst) {
-    const len = dst.length;
+  pullBlock(dst, len = dst.length) {
     const avail = Math.min(len, this.count);
     if (avail > 0) {
       const first = Math.min(avail, RING_SIZE - this.read);
@@ -111,7 +112,7 @@ class RingBuffer {
       this.read = (this.read + avail) & RING_MASK;
       this.count -= avail;
     }
-    if (avail < len) dst.fill(0, avail);
+    if (avail < len) dst.fill(0, avail, len);
   }
 }
 
@@ -119,8 +120,10 @@ class RnnoiseProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
     this.destroyed = false;
+    this.ready = false;
     this.bypass = false;
-    this.telemetryEnabled = Boolean(options?.processorOptions?.telemetryEnabled);
+    const opts = options?.processorOptions || {};
+    this.telemetryEnabled = Boolean(opts.telemetryEnabled);
     this.runtime = null;
     this.state = 0;
     this.pcmPtr = 0;
@@ -130,7 +133,20 @@ class RnnoiseProcessor extends AudioWorkletProcessor {
     this.inPos = 0;
     this.outScratch = new Float32Array(FRAME_SIZE);
     this.outRing = new RingBuffer(RING_SIZE);
-    this.outRing.prime(PRIME_SAMPLES);
+
+    this.isNative48k = sampleRate === MODEL_SAMPLE_RATE;
+    this.is96k = sampleRate === MODEL_SAMPLE_RATE * 2;
+    this.inPrev1 = 0;
+    this.inPrev2 = 0;
+    this.inPhase = 0;
+    this.inStep = sampleRate / MODEL_SAMPLE_RATE;
+    this.inOdd = false;
+    this.outPrev = 0;
+    this.outNext = 0;
+    this.outPhase = 1;
+    this.outStep = MODEL_SAMPLE_RATE / sampleRate;
+    this.outHalf = new Float32Array(128);
+    this.singleSample = new Float32Array(1);
 
     this.frameCount = 0;
     this.vadMax = 0;
@@ -151,16 +167,30 @@ class RnnoiseProcessor extends AudioWorkletProcessor {
       }
     };
 
+    void this.init(opts);
+  }
+
+  async init(opts) {
     try {
-      const wasmModule = options?.processorOptions?.wasmModule;
-      if (!(wasmModule instanceof WebAssembly.Module)) {
-        throw new Error('Módulo WASM do RNNoise ausente.');
+      let wasmModule = opts.wasmModule instanceof WebAssembly.Module ? opts.wasmModule : null;
+      if (!wasmModule) {
+        if (cachedRnnoiseModule) {
+          wasmModule = cachedRnnoiseModule;
+        } else if (opts.wasmBytes instanceof ArrayBuffer) {
+          cachedRnnoiseModule = await WebAssembly.compile(opts.wasmBytes);
+          wasmModule = cachedRnnoiseModule;
+        } else {
+          throw new Error('Binário WASM do RNNoise ausente.');
+        }
       }
+      if (this.destroyed) return;
       this.runtime = getRuntime(wasmModule);
       this.state = this.runtime.create(0);
       this.pcmPtr = this.runtime.malloc(FRAME_SIZE * 4);
       this.pcmOffset = this.pcmPtr >> 2;
-      this.port.postMessage({ type: 'ready', frameLength: FRAME_SIZE });
+      this.outRing.prime(this.isNative48k ? PRIME_SAMPLES : 512);
+      this.ready = true;
+      this.port.postMessage({ type: 'ready', frameLength: FRAME_SIZE, sampleRate });
     } catch (error) {
       this.destroy();
       this.port.postMessage({ type: 'error', message: error instanceof Error ? error.message : String(error) });
@@ -170,12 +200,21 @@ class RnnoiseProcessor extends AudioWorkletProcessor {
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.ready = false;
     try {
       if (this.state && this.runtime) this.runtime.destroy(this.state);
       if (this.pcmPtr && this.runtime) this.runtime.free(this.pcmPtr);
     } catch { /* worklet encerrando */ }
     this.state = 0;
     this.pcmPtr = 0;
+  }
+
+  push48kSample(sample) {
+    this.inBuffer[this.inPos++] = sample;
+    if (this.inPos === FRAME_SIZE) {
+      this.processFrame();
+      this.inPos = 0;
+    }
   }
 
   processFrame() {
@@ -228,29 +267,96 @@ class RnnoiseProcessor extends AudioWorkletProcessor {
     if (!output || !output.length) return true;
     const outChannel = output[0];
 
-    if (!this.state || !input || !input.length || !input[0].length) {
+    if (!this.ready || !this.state || !input || !input.length || !input[0].length) {
       outChannel.fill(0);
       for (let ch = 1; ch < output.length; ch++) output[ch].fill(0);
       return true;
     }
 
     const inChannel = input[0];
-    let readPos = 0;
     const inLen = inChannel.length;
-    while (readPos < inLen) {
-      const copyCount = Math.min(inLen - readPos, FRAME_SIZE - this.inPos);
-      this.inBuffer.set(inChannel.subarray(readPos, readPos + copyCount), this.inPos);
-      this.inPos += copyCount;
-      readPos += copyCount;
-      if (this.inPos === FRAME_SIZE) {
-        this.processFrame();
-        this.inPos = 0;
+    const outLen = outChannel.length;
+
+    if (this.isNative48k) {
+      let readPos = 0;
+      while (readPos < inLen) {
+        const copyCount = Math.min(inLen - readPos, FRAME_SIZE - this.inPos);
+        this.inBuffer.set(inChannel.subarray(readPos, readPos + copyCount), this.inPos);
+        this.inPos += copyCount;
+        readPos += copyCount;
+        if (this.inPos === FRAME_SIZE) {
+          this.processFrame();
+          this.inPos = 0;
+        }
       }
+      this.outRing.pullBlock(outChannel, outLen);
+    } else if (this.is96k) {
+      let p1 = this.inPrev1;
+      let p2 = this.inPrev2;
+      let odd = this.inOdd;
+      for (let i = 0; i < inLen; i++) {
+        const x = inChannel[i];
+        if (odd) {
+          this.push48kSample(0.25 * p2 + 0.5 * p1 + 0.25 * x);
+          odd = false;
+        } else {
+          odd = true;
+        }
+        p2 = p1;
+        p1 = x;
+      }
+      this.inPrev1 = p1;
+      this.inPrev2 = p2;
+      this.inOdd = odd;
+
+      const need48 = (outLen + 1) >> 1;
+      if (need48 > this.outHalf.length) this.outHalf = new Float32Array(need48);
+      this.outRing.pullBlock(this.outHalf, need48);
+      let prev = this.outPrev;
+      let wi = 0;
+      for (let i = 0; i < need48 && wi < outLen; i++) {
+        const s = this.outHalf[i];
+        outChannel[wi++] = 0.5 * (prev + s);
+        if (wi < outLen) outChannel[wi++] = s;
+        prev = s;
+      }
+      this.outPrev = prev;
+    } else {
+      let prevIn = this.inPrev1;
+      let phase = this.inPhase;
+      const step = this.inStep;
+      for (let i = 0; i < inLen; i++) {
+        const x = inChannel[i];
+        while (phase <= 1) {
+          this.push48kSample(prevIn + (x - prevIn) * phase);
+          phase += step;
+        }
+        phase -= 1;
+        prevIn = x;
+      }
+      this.inPrev1 = prevIn;
+      this.inPhase = phase;
+
+      let outPrev = this.outPrev;
+      let outNext = this.outNext;
+      let outPhase = this.outPhase;
+      const outStep = this.outStep;
+      const single = this.singleSample;
+      for (let i = 0; i < outLen; i++) {
+        while (outPhase >= 1) {
+          outPhase -= 1;
+          outPrev = outNext;
+          this.outRing.pullBlock(single, 1);
+          outNext = single[0];
+        }
+        outChannel[i] = outPrev + (outNext - outPrev) * outPhase;
+        outPhase += outStep;
+      }
+      this.outPrev = outPrev;
+      this.outNext = outNext;
+      this.outPhase = outPhase;
     }
 
-    if (outChannel.length === QUANTUM_SIZE || outChannel.length > 0) {
-      this.outRing.pullBlock(outChannel);
-    }
     for (let ch = 1; ch < output.length; ch++) output[ch].set(outChannel);
     return true;
   }

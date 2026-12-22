@@ -3,7 +3,6 @@ const RNNOISE_WASM_URL = '/vendor/rnnoise/rnnoise.wasm';
 const DF3_WORKLET_URL = '/vendor/deepfilternet3-worklet.js';
 const DF3_WASM_URL = '/vendor/deepfilternet3/pkg/df_bg.wasm';
 const DF3_MODEL_URL = '/vendor/deepfilternet3/models/deepfilternet3.model';
-const SAMPLE_RATE = 48000;
 const TELEMETRY_FRESH_MS = 300;
 const DF3_READY_TIMEOUT_MS = 10000;
 const RNNOISE_READY_TIMEOUT_MS = 5000;
@@ -17,15 +16,10 @@ const SIMD_PROBE = new Uint8Array([
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b
 ]);
 
-async function compileWasmFromUrl(url) {
-  if (typeof WebAssembly.compileStreaming === 'function') {
-    try {
-      return await WebAssembly.compileStreaming(fetch(url));
-    } catch { /* fallback para arrayBuffer + compile se Content-Type ou stream falhar */ }
-  }
+async function fetchArrayBuffer(url) {
   const response = await fetch(url);
-  if (!response.ok) throw new Error(`Falha ao carregar WASM (HTTP ${response.status}).`);
-  return WebAssembly.compile(await response.arrayBuffer());
+  if (!response.ok) throw new Error(`Falha ao carregar ${url} (HTTP ${response.status}).`);
+  return response.arrayBuffer();
 }
 
 // Pipeline de cancelamento de ruído no cliente (DeepFilterNet3 e RNNoise via AudioWorklet/WASM).
@@ -34,7 +28,7 @@ export class NoiseCanceller {
   constructor() {
     this.context = null;
     this.modules = new Map();
-    this.rnnoiseWasmModule = null;
+    this.rnnoiseWasmBytes = null;
     this.rnnoiseModulePromise = null;
     this.df3Assets = null;
     this.df3AssetsPromise = null;
@@ -47,6 +41,7 @@ export class NoiseCanceller {
     this.lastRms = 0;
     this.lastRmsOut = 0;
     this.lastTelemetryAt = 0;
+    this.lastError = null;
   }
 
   static isSupported() {
@@ -75,12 +70,12 @@ export class NoiseCanceller {
   }
 
   async loadRnnoiseModule() {
-    if (this.rnnoiseWasmModule) return this.rnnoiseWasmModule;
+    if (this.rnnoiseWasmBytes) return this.rnnoiseWasmBytes;
     if (!NoiseCanceller.isSupported()) return null;
     if (!this.rnnoiseModulePromise) {
-      this.rnnoiseModulePromise = compileWasmFromUrl(RNNOISE_WASM_URL).then(mod => {
-        this.rnnoiseWasmModule = mod;
-        return mod;
+      this.rnnoiseModulePromise = fetchArrayBuffer(RNNOISE_WASM_URL).then(bytes => {
+        this.rnnoiseWasmBytes = bytes;
+        return bytes;
       }).catch(error => {
         this.rnnoiseModulePromise = null;
         throw error;
@@ -88,7 +83,9 @@ export class NoiseCanceller {
     }
     try {
       return await this.rnnoiseModulePromise;
-    } catch {
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error);
+      console.warn('[TuPi] NoiseCanceller: falha ao carregar RNNoise:', error);
       return null;
     }
   }
@@ -98,14 +95,11 @@ export class NoiseCanceller {
     if (!NoiseCanceller.isSupported() || !NoiseCanceller.supportsSimd128()) return null;
     if (!this.df3AssetsPromise) {
       this.df3AssetsPromise = (async () => {
-        const [wasmModule, modelBytes] = await Promise.all([
-          compileWasmFromUrl(DF3_WASM_URL),
-          fetch(DF3_MODEL_URL).then(res => {
-            if (!res.ok) throw new Error(`Falha ao carregar modelo DeepFilterNet3 (HTTP ${res.status}).`);
-            return res.arrayBuffer();
-          })
+        const [wasmBytes, modelBytes] = await Promise.all([
+          fetchArrayBuffer(DF3_WASM_URL),
+          fetchArrayBuffer(DF3_MODEL_URL)
         ]);
-        this.df3Assets = { wasmModule, modelBytes };
+        this.df3Assets = { wasmBytes, modelBytes };
         return this.df3Assets;
       })().catch(error => {
         this.df3AssetsPromise = null;
@@ -114,7 +108,9 @@ export class NoiseCanceller {
     }
     try {
       return await this.df3AssetsPromise;
-    } catch {
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error);
+      console.warn('[TuPi] NoiseCanceller: falha ao carregar DeepFilterNet3:', error);
       return null;
     }
   }
@@ -123,7 +119,8 @@ export class NoiseCanceller {
     if (!NoiseCanceller.isSupported()) return null;
     if (!this.context || this.context.state === 'closed') {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      this.context = new AudioCtx({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' });
+      // Usa o sampleRate nativo do dispositivo (evita NotSupportedError no Firefox em 96 kHz / 44.1 kHz).
+      this.context = new AudioCtx({ latencyHint: 'interactive' });
       this.modules.clear();
       this.context.addEventListener('statechange', () => {
         if (!this.context || this.suspendedForIdle || (!this.activePipeline && !this.starting)) return;
@@ -132,7 +129,6 @@ export class NoiseCanceller {
         }
       });
     }
-    if (this.context.sampleRate !== SAMPLE_RATE) return null;
     if (!this.suspendedForIdle && this.context.state !== 'running') {
       this.context.resume().catch(() => {});
     }
@@ -158,12 +154,27 @@ export class NoiseCanceller {
     this.starting = true;
     try {
       const assets = isDf3 ? await this.loadDf3Assets() : await this.loadRnnoiseModule();
-      if (!assets) return null;
+      if (!assets) {
+        const msg = `Assets de ${isDf3 ? 'DeepFilterNet3' : 'RNNoise'} indisponíveis.`;
+        this.lastError = msg;
+        console.warn('[TuPi] NoiseCanceller:', msg);
+        return null;
+      }
 
       const context = await this.ensureContext(isDf3 ? DF3_WORKLET_URL : RNNOISE_WORKLET_URL);
-      if (!context) return null;
+      if (!context) {
+        const msg = 'AudioContext não suportado ou indisponível.';
+        this.lastError = msg;
+        console.warn('[TuPi] NoiseCanceller:', msg);
+        return null;
+      }
       const tracks = rawStream.getAudioTracks().filter(track => track.readyState === 'live');
-      if (!tracks.length) return null;
+      if (!tracks.length) {
+        const msg = 'Nenhuma faixa de áudio ativa para processar.';
+        this.lastError = msg;
+        console.warn('[TuPi] NoiseCanceller:', msg);
+        return null;
+      }
 
       source = context.createMediaStreamSource(new MediaStream(tracks));
       highpass = context.createBiquadFilter();
@@ -177,9 +188,10 @@ export class NoiseCanceller {
             numberOfOutputs: 1,
             outputChannelCount: [1],
             processorOptions: {
-              wasmModule: assets.wasmModule,
+              wasmBytes: assets.wasmBytes,
               modelBytes: assets.modelBytes,
-              attenLimDb: 50,
+              attenLimDb: 100,
+              postFilterBeta: 0.02,
               telemetryEnabled: this.telemetryEnabled
             }
           }
@@ -188,7 +200,7 @@ export class NoiseCanceller {
             numberOfOutputs: 1,
             outputChannelCount: [1],
             processorOptions: {
-              wasmModule: assets,
+              wasmBytes: assets,
               telemetryEnabled: this.telemetryEnabled
             }
           };
@@ -243,6 +255,7 @@ export class NoiseCanceller {
         this.activePipeline = pipeline;
         this.lastEngine = engineName;
         this.lastTelemetryAt = 0;
+        this.lastError = null;
         try { worklet.port.postMessage({ type: 'telemetry', enabled: this.telemetryEnabled }); } catch { /* já encerrado */ }
         if (!this.suspendedForIdle && this.context && this.context.state !== 'running' && this.context.state !== 'closed') {
           this.context.resume().catch(() => {});
@@ -282,7 +295,9 @@ export class NoiseCanceller {
 
       if (replaceActive) activate();
       return pipeline;
-    } catch {
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : String(error);
+      console.warn(`[TuPi] NoiseCanceller: falha ao iniciar ${isDf3 ? 'DeepFilterNet3' : 'RNNoise'}:`, error);
       try { worklet?.port.postMessage({ type: 'destroy' }); } catch { /* ignorar */ }
       try { if (worklet) worklet.port.onmessage = null; } catch { /* ignorar */ }
       for (const node of [source, highpass, worklet, destination]) {
@@ -331,6 +346,20 @@ export class NoiseCanceller {
       rmsOut: this.lastEngine === 'df3' ? this.lastRmsOut : 0,
       vadFresh: this.lastEngine === 'rnnoise',
       rmsOutFresh: this.lastEngine === 'df3'
+    };
+  }
+
+  isRunning() {
+    return Boolean(this.activePipeline && this.context?.state === 'running');
+  }
+
+  getDiagnostics() {
+    return {
+      contextState: this.context?.state || 'none',
+      sampleRate: this.context?.sampleRate || null,
+      engine: this.activePipeline?.engine || null,
+      suspendedForIdle: this.suspendedForIdle,
+      lastError: this.lastError
     };
   }
 

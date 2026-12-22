@@ -73,6 +73,7 @@
 .ph.ph-speaker-low:before{content:"\e44c"}
 .ph.ph-speaker-x:before{content:"\e45c"}
 .ph.ph-star:before{content:"\e46a"}
+.ph.ph-stop:before{content:"\e46c"}
 .ph.ph-sun:before{content:"\e472"}
 .ph.ph-text-t:before{content:"\e48a"}
 .ph.ph-trash:before{content:"\e4a6"}
@@ -157,6 +158,7 @@
 .ph-fill.ph-speaker-low:before{content:"\e44c"}
 .ph-fill.ph-speaker-x:before{content:"\e45c"}
 .ph-fill.ph-star:before{content:"\e46a"}
+.ph-fill.ph-stop:before{content:"\e46c"}
 .ph-fill.ph-sun:before{content:"\e472"}
 .ph-fill.ph-text-t:before{content:"\e48a"}
 .ph-fill.ph-trash:before{content:"\e4a6"}

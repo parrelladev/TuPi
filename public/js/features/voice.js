@@ -8,8 +8,9 @@ const SPEAK_OFF = 0.08;
 const HOLD_MS = 320;
 
 class Meter {
-  constructor(getStream) {
+  constructor(getStream, { getAudioLevel = null } = {}) {
     this.getStream = getStream;
+    this.getAudioLevel = getAudioLevel;
     this.key = '';
     this.source = null;
     this.analyser = null;
@@ -23,6 +24,20 @@ class Meter {
   }
 
   read(context, now, { needVoiceBand = false } = {}) {
+    if (this.getAudioLevel) {
+      const audioLevel = this.getAudioLevel();
+      if (typeof audioLevel === 'number') {
+        if (this.source) { this.dispose(); this.key = ''; }
+        const raw = Math.min(1, audioLevel * 4);
+        this.rms = audioLevel;
+        this.voiceBandRatio = 0;
+        this.level = Math.max(raw, this.level * 0.82);
+        if (this.level > SPEAK_ON) { this.speaking = true; this.lastLoud = now; }
+        else if (this.speaking && this.level < SPEAK_OFF && now - this.lastLoud > HOLD_MS) this.speaking = false;
+        return this;
+      }
+    }
+    if (!context) return this;
     const stream = this.getStream();
     const tracks = stream ? stream.getAudioTracks().filter(track => track.readyState === 'live') : [];
     const key = tracks.map(track => track.id).join(',');
@@ -84,11 +99,12 @@ class Meter {
 }
 
 export class Voice {
-  constructor(ui, media, { mutedSpeechDetector = null, onMutedSpeechAlert = null } = {}) {
+  constructor(ui, media, { mutedSpeechDetector = null, onMutedSpeechAlert = null, getRemoteAudioLevel = null } = {}) {
     this.ui = ui;
     this.media = media;
     this.mutedSpeechDetector = mutedSpeechDetector;
     this.onMutedSpeechAlert = onMutedSpeechAlert;
+    this.getRemoteAudioLevel = getRemoteAudioLevel;
     this.$ = ui.$;
     this.avatarId = loadAvatarId();
     this.customName = loadCustomName();
@@ -98,12 +114,11 @@ export class Voice {
     this.frame = 0;
     this.lastTick = 0;
     this.settings = this.loadSettings();
-    this.output = { key: '', nodes: null, makeup: 1, active: false, blocked: false, unilateral: false };
-    this.stereoProbe = { key: '', source: null, up: null, splitter: null, left: null, right: null, dataL: null, dataR: null, leftLevel: 0, rightLevel: 0, unilateralSince: 0 };
+    this.output = { key: '', nodes: null, active: false, blocked: false };
     this.lastLevels = new Map();
     this.meters = {
-      local: new Meter(() => this.media.micStream),
-      remote: new Meter(() => this.$('remoteAudio').srcObject)
+      local: new Meter(() => this.media.getMonitoredMicStream?.() || this.media.micStream),
+      remote: new Meter(() => this.$('remoteAudio').srcObject, { getAudioLevel: () => this.getRemoteAudioLevel?.() ?? null })
     };
     this.renderPickers();
     this.renderAvatars();
@@ -124,6 +139,8 @@ export class Voice {
   }
 
   onProfileChange(listener) { this.profileListeners.push(listener); }
+
+  setRemoteAudioLevelGetter(fn) { this.getRemoteAudioLevel = fn; }
 
   get name() { return this.customName || defaultNameFor(this.avatarId); }
 
@@ -292,7 +309,7 @@ export class Voice {
   }
 
   shouldRouteOutput() {
-    return Boolean(!this.settings.muted && this.settings.volume > 100) || this.output.unilateral;
+    return Boolean(!this.settings.muted && this.settings.volume > 100);
   }
 
   applyVolume() {
@@ -321,68 +338,14 @@ export class Voice {
   }
 
   applyOutputGain() {
-    const { nodes, makeup } = this.output;
+    const { nodes } = this.output;
     if (!nodes || !this.context) return;
     const level = this.settings.muted ? 0 : this.settings.volume / 100;
-    nodes.gain.gain.setTargetAtTime(level * makeup, this.context.currentTime, 0.05);
+    nodes.gain.gain.setTargetAtTime(level, this.context.currentTime, 0.05);
   }
 
-  // Monitoramento estéreo passivo (sem destino de saída): detecta se uma fonte estéreo chega
-  // apenas em um lado sem precisar desviar o áudio normal do <audio id="remoteAudio"> (preservando AEC3).
-  disposeStereoProbe() {
-    const probe = this.stereoProbe;
-    for (const node of [probe.source, probe.up, probe.splitter, probe.left, probe.right]) {
-      try { node?.disconnect(); } catch { /* já desconectado */ }
-    }
-    probe.source = probe.up = probe.splitter = probe.left = probe.right = probe.dataL = probe.dataR = null;
-    probe.leftLevel = probe.rightLevel = 0;
-    probe.unilateralSince = 0;
-  }
-
-  updateStereoProbe(tracks, key, now) {
-    const probe = this.stereoProbe;
-    if (key !== probe.key) {
-      this.disposeStereoProbe();
-      probe.key = key;
-      this.output.unilateral = false;
-      if (tracks.length) {
-        try {
-          const context = this.context;
-          const source = context.createMediaStreamSource(new MediaStream(tracks));
-          const up = context.createGain();
-          up.channelCount = 2; up.channelCountMode = 'explicit'; up.channelInterpretation = 'speakers';
-          const splitter = context.createChannelSplitter(2);
-          const left = context.createAnalyser();
-          const right = context.createAnalyser();
-          left.fftSize = right.fftSize = 512;
-          source.connect(up);
-          up.connect(splitter);
-          splitter.connect(left, 0);
-          splitter.connect(right, 1);
-          probe.source = source;
-          probe.up = up;
-          probe.splitter = splitter;
-          probe.left = left;
-          probe.right = right;
-          probe.dataL = new Uint8Array(512);
-          probe.dataR = new Uint8Array(512);
-        } catch { this.disposeStereoProbe(); }
-      }
-    }
-    if (!probe.left || !probe.right || this.output.unilateral) return;
-    probe.leftLevel = Math.max(this.rms(probe.left, probe.dataL), probe.leftLevel * 0.92);
-    probe.rightLevel = Math.max(this.rms(probe.right, probe.dataR), probe.rightLevel * 0.92);
-    const loud = Math.max(probe.leftLevel, probe.rightLevel);
-    if (loud > 0.015 && Math.min(probe.leftLevel, probe.rightLevel) < loud * 0.12) {
-      if (!probe.unilateralSince) probe.unilateralSince = now;
-      else if (now - probe.unilateralSince >= 450) this.output.unilateral = true;
-    } else {
-      probe.unilateralSince = 0;
-    }
-  }
-
-  // Roteamento Web Audio sob demanda: usado apenas para boost > 100% ou fonte estéreo unilateral.
-  // De 0% a 100% em áudio normal, o som sai direto pelo <audio id="remoteAudio"> para manter o AEC3 intacto.
+  // Roteamento Web Audio sob demanda: usado apenas para boost > 100%.
+  // De 0% a 100%, o som sai direto pelo <audio id="remoteAudio"> sem nenhum Web Audio encostando nele (preservando AEC3).
   buildOutput(tracks) {
     const context = this.context;
     const source = context.createMediaStreamSource(new MediaStream(tracks));
@@ -408,22 +371,13 @@ export class Voice {
     if (nodes) for (const node of [nodes.source, nodes.mono, nodes.gain, nodes.limiter, nodes.sink]) { try { node.disconnect(); } catch { /* já desconectado */ } }
     this.output.nodes = null;
     this.$('voiceOut').srcObject = null;
-    this.output.makeup = 1;
   }
 
-  rms(analyser, data) {
-    analyser.getByteTimeDomainData(data);
-    let sum = 0;
-    for (const value of data) { const x = (value - 128) / 128; sum += x * x; }
-    return Math.sqrt(sum / data.length);
-  }
-
-  updateOutput(now = performance.now()) {
+  updateOutput() {
     const output = this.output;
     const stream = this.$('remoteAudio').srcObject;
     const tracks = stream ? stream.getAudioTracks().filter(track => track.readyState === 'live') : [];
     const key = tracks.map(track => track.id).join(',');
-    this.updateStereoProbe(tracks, key, now);
     const needRoute = tracks.length > 0 && this.shouldRouteOutput();
     if (!needRoute) {
       if (output.nodes || output.active) {
@@ -434,13 +388,12 @@ export class Voice {
       }
       return;
     }
+    if (!this.context || this.context.state !== 'running') return;
     if (key !== output.key || !output.nodes) {
       this.disposeOutput();
       output.key = key;
-      try { this.buildOutput(tracks); } catch { this.disposeOutput(); }
+      try { this.buildOutput(tracks); this.applyOutputGain(); } catch { this.disposeOutput(); }
     }
-    const makeup = output.unilateral ? 2 : 1;
-    if (makeup !== output.makeup) { output.makeup = makeup; this.applyOutputGain(); }
     const active = Boolean(output.nodes) && this.context.state === 'running' && !output.blocked;
     if (active !== output.active) { output.active = active; this.applyVolume(); }
   }
@@ -497,23 +450,31 @@ export class Voice {
     this.frame = requestAnimationFrame(next => this.tick(next));
     if (now - this.lastTick < 33) return;
     this.lastTick = now;
-    const hasAudio = this.media.isMicCapturing() || this.$('remoteAudio').srcObject;
+    const hasRemoteStream = Boolean(this.$('remoteAudio').srcObject);
+    const hasAudio = this.media.isMicCapturing() || hasRemoteStream;
     if (!hasAudio && !this.meters.local.level && !this.meters.remote.level) {
       if (!this.output.nodes && this.context?.state === 'running') this.context.suspend().catch(() => {});
       return;
     }
-    if (!this.context) {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContext) return;
-      try { this.context = new AudioContext({ latencyHint: 'interactive' }); }
-      catch { try { this.context = new AudioContext(); } catch { return; } }
+    const remoteLevelAvailable = typeof this.getRemoteAudioLevel?.() === 'number';
+    const needLocalContext = this.media.isMicCapturing() || this.shouldRouteOutput() || Boolean(this.output.nodes) || (hasRemoteStream && !remoteLevelAvailable);
+    if (needLocalContext) {
+      if (!this.context) {
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContext) return;
+        // Usa o sampleRate nativo do dispositivo para evitar NotSupportedError no Firefox (ex.: 96 kHz).
+        try { this.context = new AudioContext({ latencyHint: 'interactive' }); }
+        catch { try { this.context = new AudioContext(); } catch { return; } }
+      }
+      if (this.context.state !== 'running') {
+        this.context.resume().catch(() => {});
+        if (this.output.active) { this.output.active = false; this.applyVolume(); }
+        if (!remoteLevelAvailable) return;
+      }
+    } else if (!this.output.nodes && this.context?.state === 'running') {
+      this.context.suspend().catch(() => {});
     }
-    if (this.context.state !== 'running') {
-      this.context.resume().catch(() => {});
-      if (this.output.active) { this.output.active = false; this.applyVolume(); }
-      return;
-    }
-    this.updateOutput(now);
+    this.updateOutput();
     const mutedInCall = Boolean(this.media.inCall && this.media.isMicMuted());
     const remoteMeter = this.meters.remote.read(this.context, now);
     const telemetry = mutedInCall
@@ -523,9 +484,11 @@ export class Voice {
       mutedInCall &&
       !telemetry.vadFresh &&
       !telemetry.rmsOutFresh &&
-      !(this.media.audioProfile === 'natural' && remoteMeter.speaking)
+      !(this.media.getCaptureSettings?.().echoCancellation === false && remoteMeter.speaking)
     );
-    const localMeter = this.meters.local.read(this.context, now, { needVoiceBand });
+    const localMeter = (needLocalContext && this.context?.state === 'running')
+      ? this.meters.local.read(this.context, now, { needVoiceBand })
+      : this.meters.local;
     const inCall = Boolean(this.media.inCall);
     const sides = [
       ['local', localMeter, inCall ? ['personLocal'] : ['lobbyPreview']],

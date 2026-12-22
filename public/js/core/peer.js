@@ -150,6 +150,20 @@ export class PeerSession {
     if (direction && !['sendrecv', 'sendonly'].includes(direction)) this.ui.notify('A conexão não negociou o envio do seu microfone. Saia da sala e entre novamente.');
   }
 
+  getRemoteAudioLevel() {
+    const receiver = this.audioTransceiver?.receiver;
+    if (typeof receiver?.getSynchronizationSources !== 'function') return null;
+    try {
+      const sources = receiver.getSynchronizationSources();
+      if (!sources || !sources.length) return 0;
+      let max = 0;
+      for (const source of sources) {
+        if (typeof source.audioLevel === 'number' && source.audioLevel > max) max = source.audioLevel;
+      }
+      return max;
+    } catch { return null; }
+  }
+
   reset() {
     clearTimeout(this.restartTimer); this.restartTimer = null; clearTimeout(this.lostTimer); this.lostTimer = null; this.restartingIce = false; this.isInitiator = false;
     diagnostics.detach();

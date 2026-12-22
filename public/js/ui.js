@@ -238,7 +238,7 @@ export function createUI() {
     const { fallback = false, loading = false, engine = 'none' } = options;
     const on = profile === 'on';
     const engineLabel = engine === 'df3' ? 'DeepFilterNet3' : engine === 'rnnoise' ? 'RNNoise' : engine === 'native' ? 'nativo do navegador' : '';
-    const label = on ? (loading ? 'Carregando…' : 'Ligado') : 'Desligado';
+    const label = !on ? 'Desligado' : loading ? 'Carregando…' : 'Ligado';
     const hint = !on
       ? 'Cancelamento de ruído: desligado (cancelamento de eco continua ativo). Clique para ligar.'
       : loading

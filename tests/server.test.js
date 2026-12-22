@@ -252,11 +252,11 @@ test('Service Worker, manifest e todos os arquivos do precache são servidos', a
   const worklet = await fetch(`${baseUrl}/vendor/rnnoise-worklet.js`);
   assert.equal(worklet.status, 200);
   assert.match(worklet.headers.get('content-type'), /javascript/);
-  assert.match(worklet.headers.get('cache-control'), /max-age=86400/);
+  assert.match(worklet.headers.get('cache-control'), /no-cache/);
   const df3Worklet = await fetch(`${baseUrl}/vendor/deepfilternet3-worklet.js`);
   assert.equal(df3Worklet.status, 200);
   assert.match(df3Worklet.headers.get('content-type'), /javascript/);
-  assert.match(df3Worklet.headers.get('cache-control'), /max-age=86400/);
+  assert.match(df3Worklet.headers.get('cache-control'), /no-cache/);
   const df3Wasm = await fetch(`${baseUrl}/vendor/deepfilternet3/pkg/df_bg.wasm`);
   assert.equal(df3Wasm.status, 200);
   assert.match(df3Wasm.headers.get('content-type'), /application\/wasm/);

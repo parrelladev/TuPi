@@ -4,10 +4,11 @@ import {
   df_create,
   df_get_frame_length,
   df_process_frame,
-  df_set_atten_lim
+  df_set_atten_lim,
+  df_set_post_filter_beta
 } from './deepfilternet3-df.js';
 
-const EXPECTED_SAMPLE_RATE = 48000;
+const MODEL_SAMPLE_RATE = 48000;
 const RING_SIZE = 4096;
 const RING_MASK = RING_SIZE - 1;
 const TELEMETRY_INTERVAL = 5; // frames (~50 ms)
@@ -15,6 +16,15 @@ const WATCHDOG_WINDOW = 100; // frames (~1 s)
 const WATCHDOG_FRAME_BUDGET_MS = 8;
 const WATCHDOG_OVER_RATIO = 0.15;
 const WATCHDOG_CONSECUTIVE = 3;
+
+// PauseGate pós-DF3: suprime cliques curtos de teclado/mouse nas pausas sem cortar fala.
+const GATE_OPEN_RMS = 0.012;
+const GATE_CLOSE_RMS = 0.007;
+const GATE_SUSTAIN_FRAMES = 5; // 50 ms contínuos para abrir (rejeita cliques mesmo com cauda STFT de 20 ms)
+const GATE_HOLD_FRAMES = 35; // 350 ms de hold após a voz cair
+const GATE_CLOSED_GAIN = 0.01; // -40 dB
+
+let cachedDf3Module = null;
 
 const wallNow = typeof performance !== 'undefined' && typeof performance.now === 'function'
   ? () => performance.now()
@@ -29,10 +39,11 @@ class RingBuffer {
   }
 
   prime(samples) {
-    this.data.fill(0, 0, samples);
+    const n = Math.min(samples, RING_SIZE);
+    this.data.fill(0, 0, n);
     this.read = 0;
-    this.write = samples & RING_MASK;
-    this.count = samples;
+    this.write = n & RING_MASK;
+    this.count = n;
   }
 
   pushBlock(src, len = src.length) {
@@ -50,8 +61,7 @@ class RingBuffer {
     this.count += len;
   }
 
-  pullBlock(dst) {
-    const len = dst.length;
+  pullBlock(dst, len = dst.length) {
     const avail = Math.min(len, this.count);
     if (avail > 0) {
       const first = Math.min(avail, RING_SIZE - this.read);
@@ -61,7 +71,7 @@ class RingBuffer {
       this.read = (this.read + avail) & RING_MASK;
       this.count -= avail;
     }
-    if (avail < len) dst.fill(0, avail);
+    if (avail < len) dst.fill(0, avail, len);
   }
 }
 
@@ -69,14 +79,39 @@ class DeepFilterNet3Processor extends AudioWorkletProcessor {
   constructor(options) {
     super();
     this.destroyed = false;
+    this.ready = false;
     this.bypass = false;
-    this.telemetryEnabled = Boolean(options?.processorOptions?.telemetryEnabled);
+    const opts = options?.processorOptions || {};
+    this.telemetryEnabled = Boolean(opts.telemetryEnabled);
     this.wasm = null;
     this.state = 0;
     this.frameLength = 480;
     this.inBuffer = new Float32Array(480);
+    this.outScratch = new Float32Array(480);
     this.inPos = 0;
     this.outRing = new RingBuffer(RING_SIZE);
+
+    // Resampler leve entre sampleRate nativo do AudioContext (ex.: 96 kHz no Windows) e 48 kHz do modelo.
+    this.ctxRate = sampleRate;
+    this.isNative48k = sampleRate === MODEL_SAMPLE_RATE;
+    this.is96k = sampleRate === MODEL_SAMPLE_RATE * 2;
+    this.inPrev1 = 0;
+    this.inPrev2 = 0;
+    this.inPhase = 0;
+    this.inStep = sampleRate / MODEL_SAMPLE_RATE;
+    this.inOdd = false;
+    this.outPrev = 0;
+    this.outNext = 0;
+    this.outPhase = 1;
+    this.outStep = MODEL_SAMPLE_RATE / sampleRate;
+    this.outHalf = new Float32Array(128);
+    this.singleSample = new Float32Array(1);
+
+    // Estado do PauseGate pós-DF3.
+    this.gateOpen = false;
+    this.gateAboveCount = 0;
+    this.gateHoldLeft = 0;
+    this.gateGain = GATE_CLOSED_GAIN;
 
     this.frameCount = 0;
     this.rmsInSum = 0;
@@ -100,26 +135,42 @@ class DeepFilterNet3Processor extends AudioWorkletProcessor {
           this.rmsOutSum = 0;
         }
       } else if (data.type === 'attenLim' && this.state && typeof data.value === 'number') {
-        const clamped = Math.max(0, Math.min(100, data.value));
-        df_set_atten_lim(this.state, clamped);
+        df_set_atten_lim(this.state, Math.max(0, Math.min(100, data.value)));
+      } else if (data.type === 'postFilterBeta' && this.state && typeof data.value === 'number') {
+        df_set_post_filter_beta(this.state, Math.max(0, Math.min(0.05, data.value)));
       }
     };
 
+    void this.init(opts);
+  }
+
+  async init(opts) {
     try {
-      if (sampleRate !== EXPECTED_SAMPLE_RATE) {
-        throw new Error(`DeepFilterNet3 requer ${EXPECTED_SAMPLE_RATE} Hz, recebeu ${sampleRate} Hz.`);
+      let module = opts.wasmModule instanceof WebAssembly.Module ? opts.wasmModule : null;
+      if (!module) {
+        if (cachedDf3Module) {
+          module = cachedDf3Module;
+        } else if (opts.wasmBytes instanceof ArrayBuffer) {
+          cachedDf3Module = await WebAssembly.compile(opts.wasmBytes);
+          module = cachedDf3Module;
+        } else {
+          throw new Error('Binário WASM do DeepFilterNet3 ausente.');
+        }
       }
-      const opts = options?.processorOptions || {};
-      this.wasm = initSync({ module: opts.wasmModule });
+      if (this.destroyed) return;
+      this.wasm = initSync({ module });
       const modelBytes = new Uint8Array(opts.modelBytes);
-      const attenLim = typeof opts.attenLimDb === 'number' ? opts.attenLimDb : 50;
+      const attenLim = typeof opts.attenLimDb === 'number' ? opts.attenLimDb : 100;
       this.state = df_create(modelBytes, attenLim);
+      const postFilterBeta = typeof opts.postFilterBeta === 'number' ? opts.postFilterBeta : 0.02;
+      df_set_post_filter_beta(this.state, Math.max(0, Math.min(0.05, postFilterBeta)));
       this.frameLength = df_get_frame_length(this.state);
       this.inBuffer = new Float32Array(this.frameLength);
-      // Pré-preenche 448 amostras (480 - gcd(480, 128)) para eliminar os 2 clicks iniciais de underflow.
-      const prime = Math.max(0, this.frameLength - 32);
+      this.outScratch = new Float32Array(this.frameLength);
+      const prime = this.isNative48k ? Math.max(0, this.frameLength - 32) : 512;
       this.outRing.prime(prime);
-      this.port.postMessage({ type: 'ready', frameLength: this.frameLength });
+      this.ready = true;
+      this.port.postMessage({ type: 'ready', frameLength: this.frameLength, sampleRate: this.ctxRate });
     } catch (error) {
       this.destroy();
       this.port.postMessage({ type: 'error', message: error instanceof Error ? error.message : String(error) });
@@ -129,6 +180,7 @@ class DeepFilterNet3Processor extends AudioWorkletProcessor {
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.ready = false;
     try {
       if (this.state && this.wasm?.__wbg_dfstate_free) {
         this.wasm.__wbg_dfstate_free(this.state, 1);
@@ -157,6 +209,14 @@ class DeepFilterNet3Processor extends AudioWorkletProcessor {
     }
   }
 
+  push48kSample(sample) {
+    this.inBuffer[this.inPos++] = sample;
+    if (this.inPos === this.frameLength) {
+      this.processFrame();
+      this.inPos = 0;
+    }
+  }
+
   processFrame() {
     const telemetry = this.telemetryEnabled;
     let rmsIn = 0;
@@ -179,15 +239,64 @@ class DeepFilterNet3Processor extends AudioWorkletProcessor {
     }
 
     const len = outFrame.length;
-    this.outRing.pushBlock(outFrame, len);
+    let sumOut = 0;
+    for (let i = 0; i < len; i++) {
+      const s = outFrame[i];
+      sumOut += s * s;
+    }
+    const rmsPostDf = len > 0 ? Math.sqrt(sumOut / len) : 0;
+
+    let finalFrame = outFrame;
+    let rmsOut = rmsPostDf;
+    if (!this.bypass) {
+      if (rmsPostDf >= GATE_OPEN_RMS) {
+        this.gateAboveCount++;
+        if (this.gateAboveCount >= GATE_SUSTAIN_FRAMES) {
+          this.gateOpen = true;
+          this.gateHoldLeft = GATE_HOLD_FRAMES;
+        }
+      } else {
+        this.gateAboveCount = 0;
+        if (this.gateOpen) {
+          if (rmsPostDf >= GATE_CLOSE_RMS) {
+            this.gateHoldLeft = GATE_HOLD_FRAMES;
+          } else {
+            this.gateHoldLeft--;
+            if (this.gateHoldLeft <= 0) this.gateOpen = false;
+          }
+        }
+      }
+
+      const targetGain = this.gateOpen ? 1 : GATE_CLOSED_GAIN;
+      const startGain = this.gateGain;
+      const scratch = this.outScratch.length === len ? this.outScratch : outFrame;
+      if (startGain === targetGain) {
+        if (targetGain === 1) {
+          finalFrame = outFrame;
+        } else {
+          for (let i = 0; i < len; i++) scratch[i] = outFrame[i] * targetGain;
+          finalFrame = scratch;
+          rmsOut = rmsPostDf * targetGain;
+        }
+      } else {
+        const step = (targetGain - startGain) / len;
+        let g = startGain;
+        let sumGated = 0;
+        for (let i = 0; i < len; i++) {
+          g += step;
+          const v = outFrame[i] * g;
+          scratch[i] = v;
+          if (telemetry) sumGated += v * v;
+        }
+        this.gateGain = targetGain;
+        finalFrame = scratch;
+        if (telemetry) rmsOut = len > 0 ? Math.sqrt(sumGated / len) : 0;
+      }
+    }
+
+    this.outRing.pushBlock(finalFrame, len);
 
     if (telemetry) {
-      let sumOut = 0;
-      for (let i = 0; i < len; i++) {
-        const s = outFrame[i];
-        sumOut += s * s;
-      }
-      const rmsOut = len > 0 ? Math.sqrt(sumOut / len) : 0;
       this.rmsInSum += rmsIn;
       this.rmsOutSum += rmsOut;
       this.frameCount++;
@@ -211,27 +320,98 @@ class DeepFilterNet3Processor extends AudioWorkletProcessor {
     if (!output || !output.length) return true;
     const outChannel = output[0];
 
-    if (!this.state || !input || !input.length || !input[0].length) {
+    if (!this.ready || !this.state || !input || !input.length || !input[0].length) {
       outChannel.fill(0);
       for (let ch = 1; ch < output.length; ch++) output[ch].fill(0);
       return true;
     }
 
     const inChannel = input[0];
-    let readPos = 0;
     const inLen = inChannel.length;
-    while (readPos < inLen) {
-      const copyCount = Math.min(inLen - readPos, this.frameLength - this.inPos);
-      this.inBuffer.set(inChannel.subarray(readPos, readPos + copyCount), this.inPos);
-      this.inPos += copyCount;
-      readPos += copyCount;
-      if (this.inPos === this.frameLength) {
-        this.processFrame();
-        this.inPos = 0;
+    const outLen = outChannel.length;
+
+    if (this.isNative48k) {
+      let readPos = 0;
+      while (readPos < inLen) {
+        const copyCount = Math.min(inLen - readPos, this.frameLength - this.inPos);
+        this.inBuffer.set(inChannel.subarray(readPos, readPos + copyCount), this.inPos);
+        this.inPos += copyCount;
+        readPos += copyCount;
+        if (this.inPos === this.frameLength) {
+          this.processFrame();
+          this.inPos = 0;
+        }
       }
+      this.outRing.pullBlock(outChannel, outLen);
+    } else if (this.is96k) {
+      // Fast-path 96 kHz <-> 48 kHz (2:1): filtro FIR 3-taps [0.25, 0.5, 0.25] + interpolação linear.
+      let p1 = this.inPrev1;
+      let p2 = this.inPrev2;
+      let odd = this.inOdd;
+      for (let i = 0; i < inLen; i++) {
+        const x = inChannel[i];
+        if (odd) {
+          this.push48kSample(0.25 * p2 + 0.5 * p1 + 0.25 * x);
+          odd = false;
+        } else {
+          odd = true;
+        }
+        p2 = p1;
+        p1 = x;
+      }
+      this.inPrev1 = p1;
+      this.inPrev2 = p2;
+      this.inOdd = odd;
+
+      const need48 = (outLen + 1) >> 1;
+      if (need48 > this.outHalf.length) this.outHalf = new Float32Array(need48);
+      this.outRing.pullBlock(this.outHalf, need48);
+      let prev = this.outPrev;
+      let wi = 0;
+      for (let i = 0; i < need48 && wi < outLen; i++) {
+        const s = this.outHalf[i];
+        outChannel[wi++] = 0.5 * (prev + s);
+        if (wi < outLen) outChannel[wi++] = s;
+        prev = s;
+      }
+      this.outPrev = prev;
+    } else {
+      // Caminho genérico para qualquer taxa (ex.: 44.1 kHz, 88.2 kHz, 192 kHz).
+      let prevIn = this.inPrev1;
+      let phase = this.inPhase;
+      const step = this.inStep;
+      for (let i = 0; i < inLen; i++) {
+        const x = inChannel[i];
+        while (phase <= 1) {
+          this.push48kSample(prevIn + (x - prevIn) * phase);
+          phase += step;
+        }
+        phase -= 1;
+        prevIn = x;
+      }
+      this.inPrev1 = prevIn;
+      this.inPhase = phase;
+
+      let outPrev = this.outPrev;
+      let outNext = this.outNext;
+      let outPhase = this.outPhase;
+      const outStep = this.outStep;
+      const single = this.singleSample;
+      for (let i = 0; i < outLen; i++) {
+        while (outPhase >= 1) {
+          outPhase -= 1;
+          outPrev = outNext;
+          this.outRing.pullBlock(single, 1);
+          outNext = single[0];
+        }
+        outChannel[i] = outPrev + (outNext - outPrev) * outPhase;
+        outPhase += outStep;
+      }
+      this.outPrev = outPrev;
+      this.outNext = outNext;
+      this.outPhase = outPhase;
     }
 
-    this.outRing.pullBlock(outChannel);
     for (let ch = 1; ch < output.length; ch++) output[ch].set(outChannel);
     return true;
   }

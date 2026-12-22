@@ -273,6 +273,7 @@ test('Media: toggle on/off mantém AEC ativo, migra localStorage legado e faz ho
   const telemetryCalls = [];
   const fakeNoiseCanceller = {
     hasDf3Assets: () => false,
+    isRunning: () => true,
     setSuspended: paused => suspendCalls.push(paused),
     setTelemetryEnabled: enabled => telemetryCalls.push(enabled),
     process: async (_stream, opts) => {
@@ -287,7 +288,9 @@ test('Media: toggle on/off mantém AEC ativo, migra localStorage legado e faz ho
       return null;
     }
   };
+  const fakeDoc = { hidden: false, addEventListener() {} };
   const Media = loadMediaClass({
+    document: fakeDoc,
     localStorage: { getItem: key => key === 'tupi-audio-profile' ? 'strong' : null, setItem: () => {} },
     navigator: {
       mediaDevices: {
@@ -303,14 +306,23 @@ test('Media: toggle on/off mantém AEC ativo, migra localStorage legado e faz ho
   const media = new Media(ui, { noiseCanceller: fakeNoiseCanceller });
   assert.equal(media.audioProfile, 'on');
   assert.equal(media.audioConstraints('').echoCancellation, true);
-  assert.equal(media.audioConstraints('').autoGainControl, true);
+  assert.equal(media.audioConstraints('').autoGainControl, false);
+  assert.equal(media.audioConstraints('').sampleRate, undefined);
 
-  // Abre imediatamente em RNNoise (suspenso no lobby) enquanto DF3 carrega em background
+  // Abre imediatamente no mic (sem bloquear em WASM/DF3) e inicia RNNoise (ativo no lobby visível) em segundo plano
   assert.equal(await media.autoEnableMicForLobby(), true);
   assert.equal(getUserMediaCalls, 1);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(suspendCalls.at(-1), false);
+  assert.equal(media.getMonitoredMicStream(), media.processedMic.stream);
+
+  // Aba em background no lobby suspende para poupar CPU; ao entrar em chamada reativa
+  fakeDoc.hidden = true;
+  media.syncNoiseCancellerIdle();
   assert.equal(suspendCalls.at(-1), true);
   media.setInCall(true);
   assert.equal(suspendCalls.at(-1), false);
+  fakeDoc.hidden = false;
   await media.attachSenders(audioSender, noopSender, noopSender);
   assert.equal(media.getNoiseCancellationState().engine, 'rnnoise');
   assert.equal(media.getNoiseCancellationState().loading, true);
@@ -344,17 +356,20 @@ test('Media: toggle on/off mantém AEC ativo, migra localStorage legado e faz ho
   assert.equal(df3Disposed, true);
   assert.equal(media.getNoiseCancellationState().engine, 'none');
   assert.equal(sentTracks.at(-1), rawStream.tracks[0]);
+  assert.equal(media.getMonitoredMicStream(), rawStream);
   assert.equal(media.audioConstraints('').echoCancellation, true);
   assert.equal(media.audioConstraints('').noiseSuppression, false);
+  assert.equal(media.audioConstraints('').autoGainControl, true);
 
   // Migração legada 'natural' -> 'off'
   const mediaLegacyOff = new (loadMediaClass({
     localStorage: { getItem: key => key === 'tupi-audio-profile' ? 'natural' : null, setItem: () => {} }
   }))(fakeUI());
   assert.equal(mediaLegacyOff.audioProfile, 'off');
+  assert.equal(mediaLegacyOff.audioConstraints('').autoGainControl, true);
 });
 
-test('Voice: saída direta (0–100%) preserva AEC3 e Web Audio só ativa acima de 100%', async () => {
+test('Voice: saída direta (0–100%) preserva AEC3 sem Web Audio e só roteia acima de 100%', async () => {
   const voiceSource = fs.readFileSync('public/js/features/voice.js', 'utf8')
     .replace(/^import .+;$/gm, '')
     .replace('export class Voice', 'class Voice');
@@ -385,37 +400,38 @@ test('Voice: saída direta (0–100%) preserva AEC3 e Web Audio só ativa acima 
   };
   let disposed = 0;
   let built = 0;
+  let streamSourcesCreated = 0;
   const ctx = {
     state: 'running',
     currentTime: 0,
-    createMediaStreamSource: () => ({ connect() {}, disconnect() {} }),
+    createMediaStreamSource: () => { streamSourcesCreated++; return { connect() {}, disconnect() {} }; },
     createGain: () => ({ connect() {}, disconnect() {}, gain: { setTargetAtTime() {} } }),
     createDynamicsCompressor: () => ({ connect() {}, disconnect() {}, threshold: {}, knee: {}, ratio: {}, attack: {}, release: {} }),
     createMediaStreamDestination: () => ({ stream: { id: 'sink' }, disconnect() {} }),
-    createChannelSplitter: () => ({ connect() {}, disconnect() {} }),
     createAnalyser: () => ({ fftSize: 512, connect() {}, disconnect() {}, getByteTimeDomainData(a) { a.fill(128); } })
   };
   const fakeVoice = Object.assign(Object.create(Voice.prototype), {
     $: id => nodes[id],
     context: ctx,
     settings: { volume: 100, muted: false },
-    output: { key: '', nodes: null, makeup: 1, active: false, blocked: false, unilateral: false },
-    stereoProbe: { key: '', source: null, up: null, splitter: null, left: null, right: null, dataL: null, dataR: null, leftLevel: 0, rightLevel: 0, unilateralSince: 0 },
+    output: { key: '', nodes: null, active: false, blocked: false },
     renderStates() {},
     buildOutput: function (tracks) { built++; Voice.prototype.buildOutput.call(this, tracks); },
     disposeOutput: function () { disposed++; Voice.prototype.disposeOutput.call(this); }
   });
 
-  // 100%: direto no <audio id="remoteAudio">, sem Web Audio
-  fakeVoice.updateOutput(100);
+  // 100%: direto no <audio id="remoteAudio">, ZERO Web Audio
+  fakeVoice.updateOutput();
   assert.equal(built, 0);
+  assert.equal(streamSourcesCreated, 0);
   assert.equal(remoteAudio.muted, false);
   assert.equal(voiceOut.srcObject, null);
 
   // 150%: ativa Web Audio sob demanda
   fakeVoice.settings.volume = 150;
-  fakeVoice.updateOutput(200);
+  fakeVoice.updateOutput();
   assert.equal(built, 1);
+  assert.equal(streamSourcesCreated, 1);
   assert.equal(fakeVoice.output.active, true);
   assert.equal(remoteAudio.muted, true);
   assert.ok(voiceOut.srcObject !== null);
@@ -428,4 +444,66 @@ test('Voice: saída direta (0–100%) preserva AEC3 e Web Audio só ativa acima 
   assert.equal(remoteAudio.volume, 0.8);
   assert.equal(voiceOut.srcObject, null);
   assert.ok(disposed >= 1);
+});
+
+test('Voice: Meter usa getAudioLevel sem criar createMediaStreamSource na faixa remota', async () => {
+  const voiceSource = fs.readFileSync('public/js/features/voice.js', 'utf8')
+    .replace(/^import .+;$/gm, '')
+    .replace('export class Voice', 'class Voice');
+  const context = {
+    AVATARS: [],
+    avatarById: () => ({ id: 'fox', name: 'Raposa' }),
+    avatarMarkup: () => '',
+    unknownAvatarMarkup: '',
+    loadAvatarId: () => 'fox',
+    saveAvatarId: () => {},
+    sanitizeName: x => x,
+    defaultNameFor: () => 'Raposa',
+    loadCustomName: () => '',
+    saveCustomName: () => {},
+    pop: () => {},
+    performance: { now: () => 0 },
+    MediaStream: class FakeMediaStream { constructor(t) { this.t = t; } }
+  };
+  const Meter = vm.runInNewContext(voiceSource + '\nMeter', context);
+  let sourceCalls = 0;
+  const ctx = { createMediaStreamSource: () => { sourceCalls++; return { connect() {}, disconnect() {} }; } };
+  const meter = new Meter(() => ({ getAudioTracks: () => [{ id: 't1', readyState: 'live' }] }), { getAudioLevel: () => 0.1 });
+  meter.read(ctx, 100);
+  assert.equal(sourceCalls, 0);
+  assert.equal(meter.speaking, true);
+  assert.ok(meter.level >= 0.39);
+});
+
+test('Media: mutar/desmutar em chamada atualiza UI em 1 clique mesmo com replaceTrack pendente', async () => {
+  const Media = loadMediaClass();
+  const ui = fakeUI();
+  const releases = [];
+  const audioSender = {
+    replaceTrack: () => new Promise(resolve => { releases.push(resolve); })
+  };
+  const noopSender = { replaceTrack: async () => {} };
+  const media = new Media(ui);
+  await media.autoEnableMicForLobby();
+  media.setInCall(true);
+  const attachPromise = media.attachSenders(audioSender, noopSender, noopSender);
+  await Promise.resolve();
+
+  // Muta enquanto replaceTrack ainda está pendente -> UI atualiza sincronamente em 1 clique
+  const mutePromise = media.toggleMic();
+  assert.equal(media.isMicMuted(), true);
+  assert.equal(ui.states.at(-1), 'muted');
+
+  // Desmuta imediatamente -> UI volta para 'on' sincronamente sem exigir vários cliques
+  const unmutePromise = media.toggleMic();
+  assert.equal(media.isMicActive(), true);
+  assert.equal(ui.states.at(-1), 'on');
+
+  let done = false;
+  const all = Promise.allSettled([attachPromise, mutePromise, unmutePromise]).then(() => { done = true; });
+  while (!done) {
+    while (releases.length) releases.shift()();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await all;
 });

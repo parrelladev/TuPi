@@ -79,6 +79,7 @@ const STATIC_FILES = {
   '/js/features/presence.js': 'js/features/presence.js',
   '/js/features/voice.js': 'js/features/voice.js',
   '/js/features/speaker.js': 'js/features/speaker.js',
+  '/js/features/mic-test.js': 'js/features/mic-test.js',
   '/js/features/notifier.js': 'js/features/notifier.js',
   '/js/features/screen.js': 'js/features/screen.js',
   '/js/features/noise-canceller.js': 'js/features/noise-canceller.js',
@@ -105,7 +106,7 @@ function sendStatic(req, res, urlPath, file) {
   const ext = path.extname(file);
   const fullPath = path.join(PUBLIC, file);
   const isImmutable = ext === '.wasm' || ext === '.model';
-  const isDailyCache = ext === '.woff2' || urlPath === '/vendor/rnnoise-worklet.js' || urlPath === '/vendor/deepfilternet3-worklet.js';
+  const isDailyCache = ext === '.woff2';
   const cacheControl = isImmutable ? 'public, max-age=31536000, immutable' : isDailyCache ? 'public, max-age=86400' : 'no-cache';
 
   fs.stat(fullPath, (err, stat) => {

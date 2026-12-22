@@ -503,6 +503,9 @@ input.volume-slider.boost[data-over="true"]::-moz-range-thumb { border-color: #f
 .pill-toggle[aria-pressed="true"] { border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
 .pill-toggle[aria-pressed="true"] > i { color: var(--ok-ink); }
 .pill-toggle[aria-pressed="true"] .pill-toggle-value { background: var(--ok-bg); color: var(--ok-ink); }
+.pill-test[aria-pressed="true"] { border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); }
+.pill-test[aria-pressed="true"] > i { color: var(--danger-ink); }
+.pill-test[aria-pressed="true"] .pill-toggle-value { background: var(--surface-3); color: var(--ink); }
 .lobby-side { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .lobby-side .home-brand { align-self: flex-start; margin-bottom: 4px; }
 .lobby-side .home-brand img { width: 120px; }

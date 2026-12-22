@@ -187,6 +187,13 @@ export class Diagnostics {
       this.record('ice', { rttMs: pair.currentRoundTripTime == null ? null : pair.currentRoundTripTime * 1000,
         localType: local?.candidateType, remoteType: remote?.candidateType, protocol: local?.protocol });
     }
+    const mediaSource = rows.find(row => row.type === 'media-source' && row.kind === 'audio');
+    if (mediaSource && (Number.isFinite(mediaSource.echoReturnLoss) || Number.isFinite(mediaSource.echoReturnLossEnhancement))) {
+      this.record('aec', {
+        echoReturnLoss: Number.isFinite(mediaSource.echoReturnLoss) ? mediaSource.echoReturnLoss : null,
+        echoReturnLossEnhancement: Number.isFinite(mediaSource.echoReturnLossEnhancement) ? mediaSource.echoReturnLossEnhancement : null
+      });
+    }
     const inbound = rows.filter(row => row.type === 'inbound-rtp');
     const kind = row => row.kind || row.mediaType || rows.find(item => item.id === row.codecId)?.mimeType?.split('/')[0];
     const audio = inbound.filter(row => kind(row) === 'audio');

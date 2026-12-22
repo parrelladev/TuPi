@@ -76,6 +76,15 @@ const path = require('node:path');
               window.__fakeMicGain = level;
               gain.gain.setValueAtTime(level, ctx.currentTime);
             };
+            window.__scheduleFakeBursts = (level = 0.4, count = 4, onSec = 0.015, periodSec = 0.15) => {
+              const base = ctx.currentTime + 0.02;
+              gain.gain.setValueAtTime(0, base);
+              for (let i = 0; i < count; i++) {
+                const start = base + i * periodSec;
+                gain.gain.setValueAtTime(level, start);
+                gain.gain.setValueAtTime(0, start + onSec);
+              }
+            };
             const track = dest.stream.getAudioTracks()[0];
             const origStop = track.stop.bind(track);
             track.stop = () => { try { osc.stop(); } catch {} origStop(); };
@@ -97,15 +106,18 @@ const path = require('node:path');
       await page.waitForFunction(() => document.querySelector('#lobbyPreview').dataset.mic === 'on');
     }
 
-    // 2. Toggle de cancelamento de ruído no lobby alterna entre Ligado/Desligado e persiste no localStorage.
-    await a.waitForFunction(() => (document.querySelector('#lobbyNoiseBtn').title || '').includes('DeepFilterNet3'), { timeout: 20000 });
+    // 2. Toggle de cancelamento de ruído no lobby mostra rótulo único Ligado/Desligado (com DF3 ativo no title) e persiste no localStorage.
+    await a.waitForFunction(() => document.querySelector('#lobbyNoiseValue').textContent === 'Ligado' && (document.querySelector('#lobbyNoiseBtn').title || '').includes('DeepFilterNet3'), { timeout: 20000 });
+    assert.equal(await a.locator('#lobbyNoiseValue').textContent(), 'Ligado');
+    assert.equal(await a.locator('#noiseMenuValue').textContent(), 'Ligado');
     await a.locator('#lobbyNoiseBtn').click();
     assert.equal(await a.evaluate(() => localStorage.getItem('tupi-audio-profile')), 'off');
     assert.equal(await a.locator('#lobbyNoiseValue').textContent(), 'Desligado');
     assert.equal(await a.locator('#noiseMenuValue').textContent(), 'Desligado');
     await a.locator('#lobbyNoiseBtn').click();
     assert.equal(await a.evaluate(() => localStorage.getItem('tupi-audio-profile')), 'on');
-    await a.waitForFunction(() => (document.querySelector('#lobbyNoiseBtn').title || '').includes('DeepFilterNet3'), { timeout: 15000 });
+    await a.waitForFunction(() => document.querySelector('#lobbyNoiseValue').textContent === 'Ligado' && (document.querySelector('#lobbyNoiseBtn').title || '').includes('DeepFilterNet3'), { timeout: 15000 });
+    assert.equal(await a.locator('#lobbyNoiseValue').textContent(), 'Ligado');
 
     // 3. Entrar na chamada mantém o microfone ativo para ambos e usa reprodução direta (<audio id="remoteAudio">) em 100%.
     await a.locator('#lobbyJoinBtn').click();
@@ -120,6 +132,31 @@ const path = require('node:path');
     }));
     assert.equal(directAudio.remoteMuted, false);
     assert.equal(directAudio.voiceOutActive, false);
+
+    // 3b. Medidor local reflete o áudio pós-DF3 (tom contínuo é suprimido no medidor visual).
+    await a.evaluate(() => {
+      window.__fakeMicCtx?.resume?.();
+      window.__setFakeMicLevel(0.25);
+    });
+    await a.waitForFunction(() => window.__df3Telemetry && window.__df3Telemetry.rmsIn > 0.08, { timeout: 8000 }).catch(() => {});
+    await a.waitForTimeout(350);
+    const postFilterLevel = await a.evaluate(() => parseFloat(document.querySelector('#micMeter').style.getPropertyValue('--level') || '0'));
+    assert.ok(postFilterLevel < 0.08, `medidor local pós-DF3 deveria ficar baixo, veio ${postFilterLevel}`);
+
+    // 3c. Rajadas curtas com precisão de amostra simulando cliques de teclado (15 ms a cada 150 ms) são mantidas fechadas pelo PauseGate.
+    await a.evaluate(() => window.__setFakeMicLevel(0));
+    await a.waitForTimeout(150);
+    await a.evaluate(() => window.__scheduleFakeBursts(0.4, 4, 0.015, 0.15));
+    await a.waitForTimeout(700);
+    const keyboardLevel = await a.evaluate(() => parseFloat(document.querySelector('#micMeter').style.getPropertyValue('--level') || '0'));
+    assert.ok(keyboardLevel < 0.08, `cliques curtos (teclado) deveriam ser suprimidos pelo PauseGate, veio ${keyboardLevel}`);
+    await a.evaluate(() => window.__setFakeMicLevel(0));
+
+    // 3d. Mute/unmute em 1 clique responde imediatamente.
+    await a.locator('#micBtn').click();
+    await a.waitForFunction(() => document.querySelector('#personLocal').dataset.mic === 'muted');
+    await a.locator('#micBtn').click();
+    await a.waitForFunction(() => document.querySelector('#personLocal').dataset.mic === 'on');
 
     // 4. Mutar durante a chamada entra em soft-mute e o peer remoto vê mic desligado.
     await a.locator('#micBtn').click();

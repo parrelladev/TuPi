@@ -15,6 +15,7 @@ import { NoiseCanceller } from './js/features/noise-canceller.js';
 import { MutedSpeechDetector } from './js/features/muted-speech.js';
 import { Presence } from './js/features/presence.js';
 import { Speaker } from './js/features/speaker.js';
+import { MicTest } from './js/features/mic-test.js';
 import { Notifier } from './js/features/notifier.js';
 import { ScreenControls } from './js/features/screen.js';
 import { initFx, roomIn, enterStagger, transition } from './js/fx.js';
@@ -40,6 +41,7 @@ const youtube = new YouTubeTogether(ui);
 youtube.onOpened = () => activityNotifications.publish('youtube-opened');
 const speaker = new Speaker(ui);
 chat.speaker = speaker;
+const micTest = new MicTest(ui, media, speaker);
 const notifier = new Notifier();
 const screenControls = new ScreenControls(ui, media);
 const rtcConfig = { iceServers: [] };
@@ -85,6 +87,7 @@ const peer = new PeerSession({
     graceTimer = setTimeout(() => { graceTimer = null; ui.notify('A outra pessoa saiu da chamada.'); void endCall(); }, PEER_GRACE_MS);
   }
 });
+voice.setRemoteAudioLevelGetter(() => peer.getRemoteAudioLevel());
 const connectionStats = new ConnectionStats(ui, peer, quality);
 mountDiagnostics(() => {
   if (diagnostics.automatic.measuring) {
@@ -93,13 +96,20 @@ mountDiagnostics(() => {
     if (phase !== diagnostics.phase) { diagnostics.flushFiles(); diagnostics.phase = phase; diagnostics.previous.clear(); diagnostics.record('phase'); }
   }
   const context = voice.context;
+  const remoteAudio = ui.$('remoteAudio');
+  const voiceOut = ui.$('voiceOut');
   diagnostics.record('audio-context', { state: context?.state, baseLatencyMs: context?.baseLatency == null ? null : context.baseLatency * 1000,
-    outputLatencyMs: context?.outputLatency == null ? null : context.outputLatency * 1000, routed: voice.output.active, blocked: voice.output.blocked });
+    outputLatencyMs: context?.outputLatency == null ? null : context.outputLatency * 1000, routed: voice.output.active, blocked: voice.output.blocked,
+    voiceVolume: voice.settings.volume, remoteAudioMuted: remoteAudio?.muted, remoteAudioVolume: remoteAudio?.volume,
+    remoteAudioSinkId: remoteAudio?.sinkId || 'default', voiceOutActive: Boolean(voiceOut?.srcObject) });
   const settings = media.getCaptureSettings();
   const nc = media.getNoiseCancellationState();
+  const ncDiag = noiseCanceller.getDiagnostics?.() || {};
   diagnostics.record('capture', { streamPresent: media.isMicCapturing(), micActive: media.isMicActive(), micMuted: media.isMicMuted(),
     audioTrackCount: media.micStream?.getAudioTracks().length || 0,
+    outboundTrackLabel: media.getOutboundAudioTrack()?.label || null,
     noiseCancellation: nc.profile, noiseCancellationEngine: nc.engine, noiseCancellationActive: nc.active, noiseCancellationLoading: nc.loading, noiseCancellationFallback: nc.fallback,
+    noiseContextState: ncDiag.contextState, noiseSampleRate: ncDiag.sampleRate, noiseSuspendedForIdle: ncDiag.suspendedForIdle, noiseLastError: ncDiag.lastError,
     latencyMs: settings.latency == null ? null : settings.latency * 1000,
     sampleRate: settings.sampleRate, echoCancellation: settings.echoCancellation, noiseSuppression: settings.noiseSuppression, autoGainControl: settings.autoGainControl });
   diagnostics.record('buffers', { chatBytes: chat.channel?.bufferedAmount, fileBytes: files.channel?.bufferedAmount,
@@ -138,6 +148,7 @@ function setCount(count) {
 async function startCall() {
   clearGrace();
   if (inCall) return;
+  micTest.stop();
   inCall = true;
   media.setInCall(true);
   void media.ensureMicForCall();
@@ -259,6 +270,7 @@ async function joinLobby() {
 
 async function leaveLobby() {
   leaving = true;
+  micTest.stop();
   clearTimeout(fullTimer);
   clearGrace();
   stopAutoReconnect();

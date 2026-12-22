@@ -43,6 +43,9 @@ export class Media {
     ui.$('cameraSelect').addEventListener('change', event => { void this.changeDevice('videoinput', event.target.value); });
     ui.$('audioProfile')?.addEventListener('change', event => { void this.setAudioProfile(event.target.value); });
     this.emitNoiseUI();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => this.syncNoiseCancellerIdle());
+    }
     navigator.mediaDevices?.addEventListener?.('devicechange', () => { void this.refreshDevices(); });
     void this.refreshDevices();
   }
@@ -73,8 +76,12 @@ export class Media {
     });
   }
 
-  // Como echoCancellation e autoGainControl ficam sempre ligados, alternar entre 'on' e 'off'
-  // faz hot-swap sem reabrir o microfone nem resetar o AEC3.
+  syncNoiseCancellerIdle() {
+    const hiddenInLobby = !this.inCall && typeof document !== 'undefined' && document.hidden === true;
+    this.noiseCanceller?.setSuspended?.(hiddenInLobby || !this.processedMic);
+  }
+
+  // Alternar entre 'on' e 'off' faz hot-swap sem reabrir o microfone nem resetar o AEC3.
   async setAudioProfile(profile) {
     if (!Media.AUDIO_PROFILES.includes(profile)) return;
     if (profile === this.audioProfile && !this.noiseCancellationFallback) return;
@@ -90,7 +97,7 @@ export class Media {
     if (profile === 'off') {
       this.processedMic = null;
       this.noiseCancellationEngine = 'none';
-      try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: false }); } catch { /* segue */ }
+      try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: false, autoGainControl: true }); } catch { /* segue */ }
       if (epoch !== this.micEpoch || this.micStream !== rawStream) return;
       this.noiseCanceller?.setTelemetryEnabled?.(false);
       await this.syncAudioSender();
@@ -98,6 +105,8 @@ export class Media {
       this.emitNoiseUI();
       return;
     }
+    try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: false, autoGainControl: false }); } catch { /* segue */ }
+    if (epoch !== this.micEpoch || this.micStream !== rawStream) return;
     const result = await this.applyNoiseCancellation(rawStream, epoch);
     if (epoch !== this.micEpoch || this.micStream !== rawStream || result?.stale) {
       result?.pipeline?.dispose?.({ suspend: false });
@@ -105,7 +114,7 @@ export class Media {
     }
     this.processedMic = result.pipeline;
     this.noiseCanceller?.setTelemetryEnabled?.(this.inCall && this.micMuted);
-    this.noiseCanceller?.setSuspended?.(!this.inCall || !result.pipeline);
+    this.syncNoiseCancellerIdle();
     await this.syncAudioSender();
     if (oldProcessed && oldProcessed !== result.pipeline) oldProcessed.dispose?.({ suspend: !result.pipeline });
     if (result.needsDf3Upgrade) void this.upgradeToDf3(rawStream, epoch);
@@ -115,6 +124,12 @@ export class Media {
   isMicActive() { return Boolean(this.micStream) && !this.micMuted; }
   isMicMuted() { return Boolean(this.micStream) && this.micMuted; }
   getOutboundAudioTrack() { return this.isMicActive() ? (this.processedMic?.track || this.micStream?.getAudioTracks()[0] || null) : null; }
+  getMonitoredMicStream() {
+    if (this.isMicActive() && this.processedMic?.stream && this.noiseCanceller?.isRunning?.() !== false) {
+      return this.processedMic.stream;
+    }
+    return this.micStream;
+  }
   getCaptureSettings() { return this.micStream?.getAudioTracks()[0]?.getSettings?.() || {}; }
   getNoiseCancellationState() {
     return {
@@ -140,25 +155,25 @@ export class Media {
     const next = Boolean(active);
     this.inCall = next;
     if (!next && this.isMicMuted()) void this.stopSource('mic');
-    this.noiseCanceller?.setSuspended?.(!next);
+    this.syncNoiseCancellerIdle();
     this.noiseCanceller?.setTelemetryEnabled?.(next && this.isMicMuted());
   }
 
-  // AEC (echoCancellation) e AGC (autoGainControl) ficam sempre ativos para evitar retorno,
-  // mesmo quando o cancelamento de ruído está desligado.
+  // AEC (echoCancellation) fica sempre ativo para evitar retorno.
+  // Com o cancelamento de ruído por IA ligado, desligamos o AGC pré-IA para não amplificar ruído/eco nas pausas.
   audioConstraints(deviceId) {
     return {
       deviceId: deviceId ? { exact: deviceId } : undefined,
       channelCount: { ideal: 1 },
       echoCancellation: true,
       noiseSuppression: false,
-      autoGainControl: true
+      autoGainControl: this.audioProfile !== 'on'
     };
   }
 
   async applyNoiseCancellation(rawStream, epoch) {
     if (this.audioProfile === 'off') {
-      try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: false }); } catch { /* segue */ }
+      try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: false, autoGainControl: true }); } catch { /* segue */ }
       this.noiseCancellationFallback = false;
       this.noiseCancellationLoading = false;
       this.noiseCancellationEngine = 'none';
@@ -197,7 +212,7 @@ export class Media {
       return { pipeline: rnnoise, needsDf3Upgrade: wantDf3 };
     }
     // Fallback final para supressão de ruído nativa do navegador.
-    try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: true }); } catch { /* segue com constraints atuais */ }
+    try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: true, autoGainControl: true }); } catch { /* segue com constraints atuais */ }
     this.noiseCancellationFallback = true;
     this.noiseCancellationLoading = false;
     this.noiseCancellationEngine = 'native';
@@ -235,7 +250,7 @@ export class Media {
     this.noiseCancellationLoading = false;
     this.noiseCancellationFallback = false;
     this.noiseCanceller?.setTelemetryEnabled?.(this.inCall && this.micMuted);
-    this.noiseCanceller?.setSuspended?.(!this.inCall);
+    this.syncNoiseCancellerIdle();
     await this.syncAudioSender();
     oldPipeline?.dispose?.({ suspend: false });
     this.emitNoiseUI();
@@ -260,10 +275,10 @@ export class Media {
     this.noiseCancellationEngine = rnnoise ? 'rnnoise' : 'native';
     if (!rnnoise) {
       this.noiseCancellationFallback = true;
-      try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: true }); } catch { /* segue */ }
+      try { await rawStream.getAudioTracks()[0]?.applyConstraints?.({ noiseSuppression: true, autoGainControl: true }); } catch { /* segue */ }
     }
     this.noiseCanceller?.setTelemetryEnabled?.(this.inCall && this.micMuted);
-    this.noiseCanceller?.setSuspended?.(!this.inCall);
+    this.syncNoiseCancellerIdle();
     await this.syncAudioSender();
     oldPipeline?.dispose?.({ suspend: !rnnoise });
     this.emitNoiseUI();
@@ -291,6 +306,21 @@ export class Media {
     return null;
   }
 
+  async startNoiseCancellationForStream(stream, epoch) {
+    const result = await this.applyNoiseCancellation(stream, epoch);
+    if (epoch !== this.micEpoch || this.micStream !== stream || result?.stale) {
+      result?.pipeline?.dispose?.({ suspend: false });
+      return;
+    }
+    const oldProcessed = this.processedMic;
+    this.processedMic = result.pipeline;
+    this.noiseCanceller?.setTelemetryEnabled?.(this.inCall && this.micMuted);
+    this.syncNoiseCancellerIdle();
+    await this.syncAudioSender();
+    if (oldProcessed && oldProcessed !== result.pipeline) oldProcessed.dispose?.({ suspend: !result.pipeline });
+    if (result.needsDf3Upgrade) void this.upgradeToDf3(stream, epoch);
+  }
+
   async _acquireMic({ silent = false } = {}) {
     const apiError = this.mediaApiError('O microfone');
     if (apiError) {
@@ -303,38 +333,39 @@ export class Media {
       stream.getTracks().forEach(track => { track.onended = null; track.stop(); });
       return false;
     }
-    const result = await this.applyNoiseCancellation(stream, epoch);
-    if (epoch !== this.micEpoch || result?.stale) {
-      stream.getTracks().forEach(track => { track.onended = null; track.stop(); });
-      return false;
-    }
     this.micStream = stream;
-    this.processedMic = result.pipeline;
+    this.processedMic = null;
     this.micMuted = false;
     this.noiseCanceller?.setTelemetryEnabled?.(false);
-    this.noiseCanceller?.setSuspended?.(!this.inCall);
+    this.syncNoiseCancellerIdle();
     const track = stream.getAudioTracks()[0];
     track.onended = () => { if (this.micStream === stream) void this.stopSource('mic'); };
-    await this.syncAudioSender();
+    // Libera o botão imediatamente sem bloquear em WASM/DeepFilterNet3.
     this.ui.setMicState('on');
+    await this.syncAudioSender();
     await this.refreshDevices();
-    if (result.needsDf3Upgrade) void this.upgradeToDf3(stream, epoch);
+    if (epoch === this.micEpoch && this.micStream === stream && this.audioProfile === 'on') {
+      void this.startNoiseCancellationForStream(stream, epoch);
+    } else if (this.audioProfile === 'off') {
+      this.noiseCancellationEngine = 'none';
+      this.emitNoiseUI();
+    }
     return true;
   }
 
   async enableMic({ silent = false } = {}) {
     if (this.isMicActive()) return true;
+    if (this.isMicMuted()) {
+      this.micMuted = false;
+      this.noiseCanceller?.setTelemetryEnabled?.(false);
+      this.syncNoiseCancellerIdle();
+      this.ui.setMicState('on');
+      await this.syncAudioSender();
+      return true;
+    }
     if (this.micBusy) return false;
     this.micBusy = true;
     try {
-      if (this.isMicMuted()) {
-        this.micMuted = false;
-        this.noiseCanceller?.setTelemetryEnabled?.(false);
-        this.noiseCanceller?.setSuspended?.(!this.inCall);
-        await this.syncAudioSender();
-        this.ui.setMicState('on');
-        return true;
-      }
       return await this._acquireMic({ silent });
     } catch (error) {
       if (!silent) this.reportCaptureError(error, 'microfone');
@@ -354,27 +385,28 @@ export class Media {
   }
 
   async toggleMic() {
+    // Em chamada (soft-mute <-> ativo), resposta instantânea em 1 clique sem travar em micBusy.
+    if (this.isMicActive() && this.inCall) {
+      this.micMuted = true;
+      this.noiseCanceller?.setTelemetryEnabled?.(true);
+      this.ui.setMicState('muted');
+      await this.syncAudioSender();
+      return;
+    }
+    if (this.isMicMuted()) {
+      this.micMuted = false;
+      this.noiseCanceller?.setTelemetryEnabled?.(false);
+      this.syncNoiseCancellerIdle();
+      this.ui.setMicState('on');
+      await this.syncAudioSender();
+      return;
+    }
     if (this.micBusy) return;
     this.micBusy = true;
     try {
       if (this.isMicActive()) {
-        if (this.inCall) {
-          this.micMuted = true;
-          this.noiseCanceller?.setTelemetryEnabled?.(true);
-          await this.syncAudioSender();
-          this.ui.setMicState('muted');
-        } else {
-          this.userDisabledMicInLobby = true;
-          await this.stopSource('mic');
-        }
-        return;
-      }
-      if (this.isMicMuted()) {
-        this.micMuted = false;
-        this.noiseCanceller?.setTelemetryEnabled?.(false);
-        this.noiseCanceller?.setSuspended?.(!this.inCall);
-        await this.syncAudioSender();
-        this.ui.setMicState('on');
+        this.userDisabledMicInLobby = true;
+        await this.stopSource('mic');
         return;
       }
       this.userDisabledMicInLobby = false;
@@ -508,7 +540,7 @@ export class Media {
         this.micStream = nextStream;
         this.processedMic = result.pipeline;
         this.noiseCanceller?.setTelemetryEnabled?.(this.inCall && this.micMuted);
-        this.noiseCanceller?.setSuspended?.(!this.inCall || !result.pipeline);
+        this.syncNoiseCancellerIdle();
         await this.syncAudioSender();
         if (result.needsDf3Upgrade) void this.upgradeToDf3(nextStream, epoch);
       } else {
