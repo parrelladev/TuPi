@@ -236,29 +236,34 @@ export function createUI() {
 
   function setNoiseCancellationUI(profile, options = {}) {
     const { fallback = false, loading = false, engine = 'none' } = options;
-    const labels = {
-      strong: loading ? 'Carregando…' : fallback ? (engine === 'rnnoise' ? 'IA Leve (fallback)' : 'Padrão (fallback)') : 'IA Forte',
-      enhanced: fallback ? 'Padrão (fallback)' : 'IA Leve',
-      standard: 'Padrão',
-      natural: 'Desativado'
-    };
-    const audioProfile = $('audioProfile');
-    if (audioProfile && audioProfile.value !== profile) audioProfile.value = profile;
-    const lobbyNoise = $('lobbyNoiseSelect');
-    if (lobbyNoise && lobbyNoise.value !== profile) lobbyNoise.value = profile;
-    const label = labels[profile] || 'Padrão';
-    const valueEl = $('noiseMenuValue');
-    if (valueEl) valueEl.textContent = label;
+    const on = profile === 'on';
+    const engineLabel = engine === 'df3' ? 'DeepFilterNet3' : engine === 'rnnoise' ? 'RNNoise' : engine === 'native' ? 'nativo do navegador' : '';
+    const label = on ? (loading ? 'Carregando…' : 'Ligado') : 'Desligado';
+    const hint = !on
+      ? 'Cancelamento de ruído: desligado (cancelamento de eco continua ativo). Clique para ligar.'
+      : loading
+        ? 'Cancelamento de ruído: carregando DeepFilterNet3 em segundo plano…'
+        : fallback && engineLabel
+          ? `Cancelamento de ruído: ligado (${engineLabel}). Clique para desligar.`
+          : engineLabel
+            ? `Cancelamento de ruído: ligado (${engineLabel}). Clique para desligar.`
+            : 'Cancelamento de ruído: ligado. Clique para desligar.';
+    const lobbyBtn = $('lobbyNoiseBtn');
+    if (lobbyBtn) {
+      lobbyBtn.setAttribute('aria-pressed', String(on));
+      lobbyBtn.setAttribute('aria-label', hint);
+      lobbyBtn.title = hint;
+    }
+    const lobbyValue = $('lobbyNoiseValue');
+    if (lobbyValue) lobbyValue.textContent = label;
     const menuBtn = $('noiseMenuBtn');
     if (menuBtn) {
-      const hint = profile === 'strong' && loading
-        ? 'Cancelamento de ruído: carregando IA Forte em segundo plano…'
-        : fallback
-          ? `Cancelamento de ruído: modo solicitado indisponível, usando ${label}`
-          : `Cancelamento de ruído: ${label}. Clique para alternar.`;
+      menuBtn.setAttribute('aria-pressed', String(on));
       menuBtn.setAttribute('aria-label', hint);
       menuBtn.title = hint;
     }
+    const valueEl = $('noiseMenuValue');
+    if (valueEl) valueEl.textContent = label;
   }
 
   function setSourceState(source, state) {

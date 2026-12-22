@@ -449,12 +449,11 @@ for (const [lobbyId, mainId] of [['lobbyMicSelect', 'microphoneSelect'], ['lobby
   });
   mainSelect.addEventListener('change', () => { lobbySelect.value = mainSelect.value; });
 }
-ui.$('lobbyNoiseSelect')?.addEventListener('change', event => { void media.setAudioProfile(event.target.value); });
-const NOISE_CYCLE = Media.AUDIO_PROFILES;
-ui.$('noiseMenuBtn')?.addEventListener('click', () => {
-  const next = NOISE_CYCLE[(NOISE_CYCLE.indexOf(media.audioProfile) + 1) % NOISE_CYCLE.length];
-  void media.setAudioProfile(next);
-});
+const toggleNoiseCancellation = () => {
+  void media.setAudioProfile(media.audioProfile === 'on' ? 'off' : 'on');
+};
+ui.$('lobbyNoiseBtn')?.addEventListener('click', toggleNoiseCancellation);
+ui.$('noiseMenuBtn')?.addEventListener('click', toggleNoiseCancellation);
 ui.$('lobbyName').addEventListener('keydown', event => {
   if (event.key === 'Enter') { event.preventDefault(); event.target.blur(); if (!signaling) void joinLobby(); }
 });

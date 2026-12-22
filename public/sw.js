@@ -2,7 +2,7 @@
 
 // Service Worker do TuPi: (1) abre o app offline (rede primeiro, cache como reserva) e
 // (2) entrega arquivos recebidos por P2P ao gerenciador de downloads do navegador, em stream.
-const CACHE = 'tupi-shell-v9';
+const CACHE = 'tupi-shell-v10';
 const MODEL_CACHE = 'tupi-models-v1';
 const PRECACHE = [
   '/js/features/activity-notifications.js',

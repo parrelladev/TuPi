@@ -50,7 +50,7 @@ export class MutedSpeechDetector {
     rmsOut = 0,
     rmsOutFresh = false,
     remoteSpeaking = false,
-    audioProfile = 'strong'
+    echoCancellation = true
   }) {
     if (!mutedInCall) {
       const wasVisible = this.visible;
@@ -61,8 +61,8 @@ export class MutedSpeechDetector {
     const dt = this.lastTick === null ? 0 : Math.min(MAX_DT_MS, Math.max(0, now - this.lastTick));
     this.lastTick = now;
 
-    // No modo natural (sem AEC), o som remoto nas caixas pode vazar no microfone silenciado.
-    const echoGuard = audioProfile === 'natural' && remoteSpeaking;
+    // Se o navegador não estiver com AEC ativo, o som remoto nas caixas pode vazar no microfone silenciado.
+    const echoGuard = echoCancellation === false && remoteSpeaking;
     let isSpeech = false;
 
     if (!echoGuard) {

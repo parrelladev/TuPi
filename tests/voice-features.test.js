@@ -146,7 +146,7 @@ test('MutedSpeechDetector: auto-hide, cooldowns e reset imediato ao desmutar', a
   assert.equal(res.visible, true);
 });
 
-test('MutedSpeechDetector: prioriza VAD neural e respeita guarda de eco no modo natural', async () => {
+test('MutedSpeechDetector: prioriza VAD neural e respeita guarda de eco sem AEC', async () => {
   const { MutedSpeechDetector } = await mutedSpeechModule;
   const det = new MutedSpeechDetector();
   // RMS alto + voz alta, mas VAD neural diz que não é voz (ex: teclado) -> não dispara
@@ -155,9 +155,9 @@ test('MutedSpeechDetector: prioriza VAD neural e respeita guarda de eco no modo 
     res = det.update({ now: t, mutedInCall: true, rms: 0.12, voiceBandRatio: 0.9, vad: 0.1, vadFresh: true });
   }
   assert.equal(res.visible, false);
-  // Modo natural com remoto falando suprime alerta de eco
+  // Sem echoCancellation e com remoto falando, suprime alerta de eco
   for (let t = 1000; t <= 2000; t += 50) {
-    res = det.update({ now: t, mutedInCall: true, rms: 0.12, voiceBandRatio: 0.9, vadFresh: false, remoteSpeaking: true, audioProfile: 'natural' });
+    res = det.update({ now: t, mutedInCall: true, rms: 0.12, voiceBandRatio: 0.9, vadFresh: false, remoteSpeaking: true, echoCancellation: false });
   }
   assert.equal(res.visible, false);
   // VAD neural alto com RMS >= 0.008 dispara mesmo com RMS moderado
@@ -260,7 +260,8 @@ test('MutedSpeechDetector: detecta fala via RMS pós-DeepFilterNet3 (rmsOut)', a
   assert.equal(res.visible, true);
 });
 
-test('Media: abertura instantânea em RNNoise + hot-swap para DF3 sem vazar áudio mutado', async () => {
+test('Media: toggle on/off mantém AEC ativo, migra localStorage legado e faz hot-swap sem reabrir mic', async () => {
+  let getUserMediaCalls = 0;
   const rawStream = fakeStream();
   const rnnoiseTrack = fakeTrack('audio');
   const df3Track = fakeTrack('audio');
@@ -287,9 +288,10 @@ test('Media: abertura instantânea em RNNoise + hot-swap para DF3 sem vazar áud
     }
   };
   const Media = loadMediaClass({
+    localStorage: { getItem: key => key === 'tupi-audio-profile' ? 'strong' : null, setItem: () => {} },
     navigator: {
       mediaDevices: {
-        getUserMedia: async () => rawStream,
+        getUserMedia: async () => { getUserMediaCalls++; return rawStream; },
         enumerateDevices: async () => []
       }
     }
@@ -299,10 +301,13 @@ test('Media: abertura instantânea em RNNoise + hot-swap para DF3 sem vazar áud
   const audioSender = { replaceTrack: async track => { sentTracks.push(track); } };
   const noopSender = { replaceTrack: async () => {} };
   const media = new Media(ui, { noiseCanceller: fakeNoiseCanceller });
-  assert.equal(media.audioProfile, 'strong');
+  assert.equal(media.audioProfile, 'on');
+  assert.equal(media.audioConstraints('').echoCancellation, true);
+  assert.equal(media.audioConstraints('').autoGainControl, true);
 
   // Abre imediatamente em RNNoise (suspenso no lobby) enquanto DF3 carrega em background
   assert.equal(await media.autoEnableMicForLobby(), true);
+  assert.equal(getUserMediaCalls, 1);
   assert.equal(suspendCalls.at(-1), true);
   media.setInCall(true);
   assert.equal(suspendCalls.at(-1), false);
@@ -333,8 +338,94 @@ test('Media: abertura instantânea em RNNoise + hot-swap para DF3 sem vazar áud
   assert.equal(telemetryCalls.at(-1), false);
   assert.equal(sentTracks.at(-1), df3Track);
 
-  // Se o perfil mudar no meio de um novo download DF3, descarta pipeline obsoleto
-  await media.setAudioProfile('standard');
+  // Desligar o cancelamento de ruído faz hot-swap para faixa bruta SEM reabrir getUserMedia e mantendo AEC!
+  await media.setAudioProfile('off');
+  assert.equal(getUserMediaCalls, 1);
   assert.equal(df3Disposed, true);
-  assert.equal(media.getNoiseCancellationState().engine, 'native');
+  assert.equal(media.getNoiseCancellationState().engine, 'none');
+  assert.equal(sentTracks.at(-1), rawStream.tracks[0]);
+  assert.equal(media.audioConstraints('').echoCancellation, true);
+  assert.equal(media.audioConstraints('').noiseSuppression, false);
+
+  // Migração legada 'natural' -> 'off'
+  const mediaLegacyOff = new (loadMediaClass({
+    localStorage: { getItem: key => key === 'tupi-audio-profile' ? 'natural' : null, setItem: () => {} }
+  }))(fakeUI());
+  assert.equal(mediaLegacyOff.audioProfile, 'off');
+});
+
+test('Voice: saída direta (0–100%) preserva AEC3 e Web Audio só ativa acima de 100%', async () => {
+  const voiceSource = fs.readFileSync('public/js/features/voice.js', 'utf8')
+    .replace(/^import .+;$/gm, '')
+    .replace('export class Voice', 'class Voice');
+  const context = {
+    AVATARS: [],
+    avatarById: () => ({ id: 'fox', name: 'Raposa' }),
+    avatarMarkup: () => '',
+    unknownAvatarMarkup: '',
+    loadAvatarId: () => 'fox',
+    saveAvatarId: () => {},
+    sanitizeName: x => x,
+    defaultNameFor: () => 'Raposa',
+    loadCustomName: () => '',
+    saveCustomName: () => {},
+    pop: () => {},
+    performance: { now: () => 0 },
+    MediaStream: class FakeMediaStream { constructor(t) { this.t = t; } }
+  };
+  const Voice = vm.runInNewContext(voiceSource + '\nVoice', context);
+  const remoteAudio = { srcObject: { getAudioTracks: () => [{ id: 't1', readyState: 'live' }] }, volume: 1, muted: false };
+  const voiceOut = { srcObject: null, play: async () => {} };
+  const nodes = {
+    remoteAudio,
+    voiceOut,
+    remoteVolume: { value: '100', style: { setProperty() {} }, dataset: {} },
+    remoteVolumeText: { textContent: '' },
+    remoteMuteBtn: { setAttribute() {}, dataset: {} }
+  };
+  let disposed = 0;
+  let built = 0;
+  const ctx = {
+    state: 'running',
+    currentTime: 0,
+    createMediaStreamSource: () => ({ connect() {}, disconnect() {} }),
+    createGain: () => ({ connect() {}, disconnect() {}, gain: { setTargetAtTime() {} } }),
+    createDynamicsCompressor: () => ({ connect() {}, disconnect() {}, threshold: {}, knee: {}, ratio: {}, attack: {}, release: {} }),
+    createMediaStreamDestination: () => ({ stream: { id: 'sink' }, disconnect() {} }),
+    createChannelSplitter: () => ({ connect() {}, disconnect() {} }),
+    createAnalyser: () => ({ fftSize: 512, connect() {}, disconnect() {}, getByteTimeDomainData(a) { a.fill(128); } })
+  };
+  const fakeVoice = Object.assign(Object.create(Voice.prototype), {
+    $: id => nodes[id],
+    context: ctx,
+    settings: { volume: 100, muted: false },
+    output: { key: '', nodes: null, makeup: 1, active: false, blocked: false, unilateral: false },
+    stereoProbe: { key: '', source: null, up: null, splitter: null, left: null, right: null, dataL: null, dataR: null, leftLevel: 0, rightLevel: 0, unilateralSince: 0 },
+    renderStates() {},
+    buildOutput: function (tracks) { built++; Voice.prototype.buildOutput.call(this, tracks); },
+    disposeOutput: function () { disposed++; Voice.prototype.disposeOutput.call(this); }
+  });
+
+  // 100%: direto no <audio id="remoteAudio">, sem Web Audio
+  fakeVoice.updateOutput(100);
+  assert.equal(built, 0);
+  assert.equal(remoteAudio.muted, false);
+  assert.equal(voiceOut.srcObject, null);
+
+  // 150%: ativa Web Audio sob demanda
+  fakeVoice.settings.volume = 150;
+  fakeVoice.updateOutput(200);
+  assert.equal(built, 1);
+  assert.equal(fakeVoice.output.active, true);
+  assert.equal(remoteAudio.muted, true);
+  assert.ok(voiceOut.srcObject !== null);
+
+  // Volta para 80%: desativa Web Audio e retorna para <audio id="remoteAudio"> direto
+  fakeVoice.settings.volume = 80;
+  fakeVoice.applyVolume();
+  assert.equal(fakeVoice.output.active, false);
+  assert.equal(remoteAudio.muted, false);
+  assert.equal(remoteAudio.volume, 0.8);
+  assert.equal(voiceOut.srcObject, null);
+  assert.ok(disposed >= 1);
 });

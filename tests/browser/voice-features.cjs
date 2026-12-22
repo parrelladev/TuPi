@@ -97,29 +97,29 @@ const path = require('node:path');
       await page.waitForFunction(() => document.querySelector('#lobbyPreview').dataset.mic === 'on');
     }
 
-    // 2. Seletor de cancelamento de ruído no lobby alterna entre os 4 perfis e persiste no localStorage.
-    await a.waitForFunction(() => document.querySelector('#noiseMenuValue').textContent === 'IA Forte', { timeout: 20000 });
-    await a.selectOption('#lobbyNoiseSelect', 'standard');
-    assert.equal(await a.evaluate(() => localStorage.getItem('tupi-audio-profile')), 'standard');
-    assert.equal(await a.locator('#audioProfile').inputValue(), 'standard');
-    assert.equal(await a.locator('#noiseMenuValue').textContent(), 'Padrão');
-    await a.selectOption('#lobbyNoiseSelect', 'natural');
-    assert.equal(await a.evaluate(() => localStorage.getItem('tupi-audio-profile')), 'natural');
-    assert.equal(await a.locator('#noiseMenuValue').textContent(), 'Desativado');
-    await a.selectOption('#lobbyNoiseSelect', 'enhanced');
-    assert.equal(await a.evaluate(() => localStorage.getItem('tupi-audio-profile')), 'enhanced');
-    assert.equal(await a.locator('#noiseMenuValue').textContent(), 'IA Leve');
-    await a.selectOption('#lobbyNoiseSelect', 'strong');
-    assert.equal(await a.evaluate(() => localStorage.getItem('tupi-audio-profile')), 'strong');
-    await a.waitForFunction(() => document.querySelector('#noiseMenuValue').textContent === 'IA Forte', { timeout: 15000 });
+    // 2. Toggle de cancelamento de ruído no lobby alterna entre Ligado/Desligado e persiste no localStorage.
+    await a.waitForFunction(() => (document.querySelector('#lobbyNoiseBtn').title || '').includes('DeepFilterNet3'), { timeout: 20000 });
+    await a.locator('#lobbyNoiseBtn').click();
+    assert.equal(await a.evaluate(() => localStorage.getItem('tupi-audio-profile')), 'off');
+    assert.equal(await a.locator('#lobbyNoiseValue').textContent(), 'Desligado');
+    assert.equal(await a.locator('#noiseMenuValue').textContent(), 'Desligado');
+    await a.locator('#lobbyNoiseBtn').click();
+    assert.equal(await a.evaluate(() => localStorage.getItem('tupi-audio-profile')), 'on');
+    await a.waitForFunction(() => (document.querySelector('#lobbyNoiseBtn').title || '').includes('DeepFilterNet3'), { timeout: 15000 });
 
-    // 3. Entrar na chamada mantém o microfone ativo para ambos.
+    // 3. Entrar na chamada mantém o microfone ativo para ambos e usa reprodução direta (<audio id="remoteAudio">) em 100%.
     await a.locator('#lobbyJoinBtn').click();
     await b.locator('#lobbyJoinBtn').click();
     for (const page of pages) {
       await page.waitForFunction(() => document.querySelector('#chatStatus').textContent === 'Conectado');
       await page.waitForFunction(() => document.querySelector('#personLocal').dataset.mic === 'on');
     }
+    const directAudio = await a.evaluate(() => ({
+      remoteMuted: document.querySelector('#remoteAudio').muted,
+      voiceOutActive: Boolean(document.querySelector('#voiceOut').srcObject)
+    }));
+    assert.equal(directAudio.remoteMuted, false);
+    assert.equal(directAudio.voiceOutActive, false);
 
     // 4. Mutar durante a chamada entra em soft-mute e o peer remoto vê mic desligado.
     await a.locator('#micBtn').click();
@@ -127,7 +127,7 @@ const path = require('node:path');
     assert.equal(await a.locator('#stateLocal').textContent(), 'Microfone silenciado');
     await b.waitForFunction(() => document.querySelector('#personRemote').dataset.mic === 'off');
 
-    // 5. Sob IA Forte (DeepFilterNet3), tom contínuo sintético (não-voz) deve ser fortemente suprimido
+    // 5. Com cancelamento ligado (DeepFilterNet3), tom contínuo sintético (não-voz) deve ser fortemente suprimido
     //    sem gerar falso positivo no aviso de fala silenciada.
     await a.evaluate(() => {
       window.__fakeMicCtx?.resume?.();
@@ -140,11 +140,10 @@ const path = require('node:path');
     assert.equal(await a.locator('#mutedSpeechAlert').isVisible(), false);
     assert.equal(await a.evaluate(() => window.mutedSpeechSoundNotes.length), 0);
 
-    // 6. No modo padrão (trocando pelo menu real da chamada), o sinal dispara o pill de aviso e toca o som uma vez.
+    // 6. Desligando o cancelamento pelo menu Mais na chamada, o sinal vocal dispara o aviso e toca o som uma vez.
     await a.locator('#moreBtn').click();
-    await a.locator('#devicesMenuToggle').click();
-    await a.selectOption('#audioProfile', 'standard');
-    await a.waitForFunction(() => document.querySelector('#noiseMenuValue').textContent === 'Padrão');
+    await a.locator('#noiseMenuBtn').click();
+    await a.waitForFunction(() => document.querySelector('#noiseMenuValue').textContent === 'Desligado');
     await a.locator('#moreBtn').click();
     await a.evaluate(() => {
       window.__fakeMicCtx?.resume?.();
@@ -163,7 +162,7 @@ const path = require('node:path');
 
     assert.deepEqual(errors, [], `pageerrors: ${errors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `console errors: ${consoleErrors.join('; ')}`);
-    console.log(`PASS: auto-mic no lobby, DeepFilterNet3 (atenuação ${attenuationDb.toFixed(1)} dB, sem falso positivo), 4 perfis, soft-mute, presença remota e aviso visual+sonoro.`);
+    console.log(`PASS: saída direta AEC3, toggle on/off (DeepFilterNet3 ${attenuationDb.toFixed(1)} dB), soft-mute, presença remota e aviso visual+sonoro.`);
   } finally {
     await browser?.close();
     server.kill();
