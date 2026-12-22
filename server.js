@@ -34,7 +34,7 @@ const MAX_CONNECTIONS_PER_IP = 12;
 const MAX_CONNECTIONS = 200;
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; media-src 'self' blob: https:; connect-src 'self' ws: wss: https://www.youtube.com stun: stuns: turn: turns:; frame-src https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
-const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json', '.wasm': 'application/wasm', '.gz': 'application/gzip' };
+const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json', '.wasm': 'application/wasm', '.model': 'application/octet-stream' };
 const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.svg', '.webmanifest', '.wasm', '.json']);
 const MIN_COMPRESS_BYTES = 1024;
 const STATIC_FILES = {
@@ -90,7 +90,7 @@ const STATIC_FILES = {
   '/vendor/rnnoise/rnnoise.wasm': 'vendor/rnnoise/rnnoise.wasm',
   '/vendor/deepfilternet3-worklet.js': 'vendor/deepfilternet3-worklet.js',
   '/vendor/deepfilternet3/pkg/df_bg.wasm': 'vendor/deepfilternet3/pkg/df_bg.wasm',
-  '/vendor/deepfilternet3/models/DeepFilterNet3_onnx.tar.gz': 'vendor/deepfilternet3/models/DeepFilterNet3_onnx.tar.gz'
+  '/vendor/deepfilternet3/models/deepfilternet3.model': 'vendor/deepfilternet3/models/deepfilternet3.model'
 };
 
 function pickEncoding(req, ext, size) {
@@ -104,7 +104,7 @@ function pickEncoding(req, ext, size) {
 function sendStatic(req, res, urlPath, file) {
   const ext = path.extname(file);
   const fullPath = path.join(PUBLIC, file);
-  const isImmutable = ext === '.wasm' || ext === '.gz';
+  const isImmutable = ext === '.wasm' || ext === '.model';
   const isDailyCache = ext === '.woff2' || urlPath === '/vendor/rnnoise-worklet.js' || urlPath === '/vendor/deepfilternet3-worklet.js';
   const cacheControl = isImmutable ? 'public, max-age=31536000, immutable' : isDailyCache ? 'public, max-age=86400' : 'no-cache';
 

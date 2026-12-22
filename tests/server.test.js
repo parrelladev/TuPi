@@ -278,12 +278,12 @@ test('Service Worker, manifest e todos os arquivos do precache são servidos', a
   assert.equal(rnnoiseWasm.status, 200);
   assert.match(rnnoiseWasm.headers.get('content-type'), /application\/wasm/);
   assert.match(rnnoiseWasm.headers.get('cache-control'), /immutable/);
-  const df3Model = await fetch(`${baseUrl}/vendor/deepfilternet3/models/DeepFilterNet3_onnx.tar.gz`, { headers: { 'Accept-Encoding': 'br, gzip' } });
+  const df3Model = await fetch(`${baseUrl}/vendor/deepfilternet3/models/deepfilternet3.model`, { headers: { 'Accept-Encoding': 'br, gzip' } });
   assert.equal(df3Model.status, 200);
-  assert.match(df3Model.headers.get('content-type'), /application\/gzip/);
+  assert.match(df3Model.headers.get('content-type'), /application\/octet-stream/);
   assert.match(df3Model.headers.get('cache-control'), /immutable/);
   assert.equal(df3Model.headers.get('content-encoding'), null);
   assert.ok(Number(df3Model.headers.get('content-length')) > 1000000);
-  assert.ok(!urls.some(u => u.includes('df_bg.wasm') || u.includes('DeepFilterNet3_onnx.tar.gz') || u.includes('rnnoise.wasm')));
+  assert.ok(!urls.some(u => u.includes('df_bg.wasm') || u.includes('deepfilternet3.model') || u.includes('rnnoise.wasm')));
   assert.ok(Number(worklet.headers.get('content-length') || (await worklet.text()).length) < 20000);
 });

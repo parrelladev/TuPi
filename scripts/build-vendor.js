@@ -51,7 +51,7 @@ esbuild.buildSync({
 // Verifica integridade dos assets locais do DeepFilterNet3 (workadventure/noise-suppression, MIT/Apache-2.0).
 const DF3_CHECKSUMS = [
   ['deepfilternet3/pkg/df_bg.wasm', '8EBF2B217B80FC128505B993C8D7D7D892DF5A845AB7A2516FED74B76E7FE708'],
-  ['deepfilternet3/models/DeepFilterNet3_onnx.tar.gz', 'C94D91F70911001C946E0FABB4AA9ADC37045F45A03B56008CB0C8244CB63616']
+  ['deepfilternet3/models/deepfilternet3.model', 'C94D91F70911001C946E0FABB4AA9ADC37045F45A03B56008CB0C8244CB63616']
 ];
 for (const [rel, expected] of DF3_CHECKSUMS) {
   const full = path.join(out, rel);
